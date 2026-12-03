@@ -145,34 +145,109 @@ async function latestBlocks() {
   return headers.map((b) => ({ height: b.height, hash: b.hash, time: b.time, txs: b.nTx ?? null }));
 }
 
-// The four indexes EvrLight reads. There is no getindexinfo on a node this old, so each one
-// is probed with a harmless call and judged by what comes back. Three answers, not two: a
-// message that does not clearly say an index is off is reported as unknown with the node's
-// own words, rather than guessed at.
-const INDEX_PROBES = [
-  ['txindex', 'getrawtransaction', ['0000000000000000000000000000000000000000000000000000000000000001']],
-  ['addressindex', 'getaddresstxids', [{ addresses: ['mfWxJ45yp2SFn7UciZyNpvDKrzbhyfKrY8'] }]],
-  ['spentindex', 'getspentinfo', [{ txid: '0000000000000000000000000000000000000000000000000000000000000001', index: 0 }]],
-  ['assetindex', 'getassetdata', ['EVRLIGHT_INDEX_PROBE_DOES_NOT_EXIST']],
-];
+// The four indexes EvrLight reads. There is no getindexinfo on a node this old, so each is
+// probed and the reply read. Each index refuses differently, and two of them cannot simply
+// be asked, so there is one reader per index rather than one rule for all four. Where a
+// probe genuinely cannot decide, the answer is "unknown" with the node's own words.
+const BOGUS_TXID = '0000000000000000000000000000000000000000000000000000000000000001';
+const PROBE_ADDRESS = 'mfWxJ45yp2SFn7UciZyNpvDKrzbhyfKrY8';
+const PROBE_ASSET = 'INDEXPROBE';
+// How far back to look for a transaction that spends something, for the spentindex probe.
+const SPENT_PROBE_BLOCKS = 25;
+const SPENT_PROBE_TXS = 5;
+// Returned by listaddressesbyasset and listassetbalancesbyaddress, as a successful result
+// rather than an error, when the node was started without -assetindex.
+const ASSET_INDEX_OFF = '_This rpc call is not functional unless -assetindex is enabled';
 
-function indexVerdict(name, reply) {
-  if (reply.ok) return { name, state: 'available', message: null };
+const verdict = (name, state, message = null) => ({ name, state, message });
+
+// getrawtransaction says which of the two it is: without the index the message names
+// -txindex, with it the transaction is simply not there.
+function readTxIndex(reply) {
+  if (reply.ok) return verdict('txindex', 'available');
   const said = reply.message.toLowerCase();
-  // "Address index not enabled", "Spent index not enabled", "Use -txindex", "-assetindex"
-  if (said.includes('not enabled') || said.includes('-txindex') || said.includes('-assetindex')) {
-    return { name, state: 'missing', message: reply.message };
+  if (said.includes('-txindex')) return verdict('txindex', 'missing', reply.message);
+  if (said.includes('no such')) return verdict('txindex', 'available');
+  return verdict('txindex', 'unknown', reply.message);
+}
+
+// getaddresstxids throws "Address index not enabled"; an empty list means it is on.
+function readAddressIndex(reply) {
+  if (reply.ok) return verdict('addressindex', 'available');
+  const said = reply.message.toLowerCase();
+  if (said.includes('not enabled')) return verdict('addressindex', 'missing', reply.message);
+  return verdict('addressindex', 'unknown', reply.message);
+}
+
+// listaddressesbyasset does not throw when the index is off: it returns a sentence saying so
+// as a successful result, before it even checks its arguments. getassetdata is no use as a
+// probe, because it answers out of the asset cache whether or not -assetindex is set.
+function readAssetIndex(reply) {
+  if (!reply.ok) return verdict('assetindex', 'unknown', reply.message);
+  if (typeof reply.value === 'string') {
+    return reply.value.startsWith(ASSET_INDEX_OFF)
+      ? verdict('assetindex', 'missing', reply.value.replace(/^_/, ''))
+      : verdict('assetindex', 'unknown', reply.value);
   }
-  // The probe asked for something that does not exist; being told so means the index answered.
-  if (said.includes('no such') || said.includes('not found') || said.includes("doesn't exist") || said.includes('does not exist')) {
-    return { name, state: 'available', message: null };
+  return verdict('assetindex', 'available');
+}
+
+// getspentinfo answers "Unable to get spent info" both when the index is off and when the
+// outpoint simply is not in it, so asking about a made-up outpoint decides nothing. Asking
+// about an outpoint that is certainly spent does: if the index is on, it must know of it.
+function readSpentIndex(reply, outpoint) {
+  if (reply.ok) return verdict('spentindex', 'available');
+  if (!outpoint) return verdict('spentindex', 'unknown', reply.message);
+  return verdict('spentindex', 'missing',
+    `${reply.message} \u2014 asked about ${outpoint.txid}:${outpoint.index}, which a later block spends.`);
+}
+
+// A transaction input from a recent block: an outpoint the chain itself proves was spent.
+async function findSpentOutpoint() {
+  const [height] = await rpcBatch([['getblockcount']]);
+  for (let h = height, tried = 0; h > 0 && tried < SPENT_PROBE_BLOCKS; h--, tried++) {
+    const [hash] = await rpcBatch([['getblockhash', [h]]]);
+    const [block] = await rpcBatch([['getblock', [hash]]]);
+    // The first transaction in a block is the coinbase, which spends nothing.
+    for (const txid of (block.tx || []).slice(1, 1 + SPENT_PROBE_TXS)) {
+      const [tx] = await rpcSettled([['getrawtransaction', [txid, 1]]]);
+      if (!tx.ok) continue;
+      const vin = (tx.value.vin || []).find((i) => i.txid);
+      if (vin) return { txid: vin.txid, index: vin.vout };
+    }
   }
-  return { name, state: 'unknown', message: reply.message };
+  return null;
+}
+
+async function probeSpentIndex() {
+  let outpoint = null;
+  try {
+    outpoint = await findSpentOutpoint();
+  } catch (e) {
+    return verdict('spentindex', 'unknown', e instanceof RpcError ? e.message : 'Could not look for a spend to test with.');
+  }
+  if (!outpoint) {
+    return verdict('spentindex', 'unknown',
+      `No transaction in the last ${SPENT_PROBE_BLOCKS} blocks spends anything, so there is nothing to test the index with yet.`);
+  }
+  const [reply] = await rpcSettled([['getspentinfo', [outpoint]]]);
+  return readSpentIndex(reply, outpoint);
 }
 
 async function indexes() {
-  const replies = await rpcSettled(INDEX_PROBES.map(([, method, params]) => [method, params]));
-  return { indexes: INDEX_PROBES.map(([name], i) => indexVerdict(name, replies[i])) };
+  const [tx, address, asset] = await rpcSettled([
+    ['getrawtransaction', [BOGUS_TXID]],
+    ['getaddresstxids', [{ addresses: [PROBE_ADDRESS] }]],
+    ['listaddressesbyasset', [PROBE_ASSET]],
+  ]);
+  return {
+    indexes: [
+      readTxIndex(tx),
+      readAddressIndex(address),
+      await probeSpentIndex(),
+      readAssetIndex(asset),
+    ],
+  };
 }
 
 // The node's own wallet: what it holds, never how to spend it. No key, seed, private key or
@@ -207,7 +282,7 @@ function cached(fn, ms) {
 }
 const cachedStatus = cached(status, 2000);
 const cachedBlocks = cached(latestBlocks, 5000);
-const cachedIndexes = cached(indexes, 30000);
+const cachedIndexes = cached(indexes, 300000);
 const cachedWallet = cached(wallet, 5000);
 
 // Widgets for the umbrelOS home screen. umbreld fetches these on the app network and draws
@@ -328,4 +403,4 @@ if (require.main === module) {
   for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => process.exit(0));
 }
 
-module.exports = { indexVerdict, peerNetwork, splitUnits, server };
+module.exports = { readTxIndex, readAddressIndex, readAssetIndex, readSpentIndex, peerNetwork, splitUnits, server };

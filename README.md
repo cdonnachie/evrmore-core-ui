@@ -55,14 +55,24 @@ the server.
 
 ## Reading the index states
 
-There is no `getindexinfo` on a node this old, so each index is probed with a
-call that asks for something which cannot exist, and the answer is read:
+There is no `getindexinfo` on a node this old, so each index has to be probed.
+All four refuse differently, and two of them cannot simply be asked, so there
+is one reader per index rather than one rule for all four.
+
+| Index | Probe | How it refuses |
+|---|---|---|
+| `txindex` | `getrawtransaction` on a made-up txid | The message names `-txindex`. With the index on it just says "No such mempool or blockchain transaction", so the two are told apart by that switch name — and since both begin "No such", the order they are checked in matters. |
+| `addressindex` | `getaddresstxids` on an address with no history | Throws "Address index not enabled". An empty list means it is on. |
+| `spentindex` | `getspentinfo` on an outpoint a later block **is known to spend** | Throws "Unable to get spent info" — but so does a working index asked about an outpoint it has never seen. The two are only distinguishable if the outpoint is certainly spent, so the probe first walks back through recent blocks for a transaction input to ask about. |
+| `assetindex` | `listaddressesbyasset` | Does not throw at all. It **returns a sentence** saying the call is not functional without `-assetindex`, as a successful result, before it even checks its arguments. `getassetdata` is no use here: it answers out of the asset cache whether or not the index is set. |
+
+Three states, because two of these probes can genuinely fail to decide:
 
 | State | What it means |
 |---|---|
-| Available | The call answered, or said the thing asked for does not exist. Either way the index replied. |
-| Missing | The node said the index is not enabled. |
-| Unreadable | Something else came back. The node's own words are kept, in the tooltip, rather than guessed at. |
+| Available | The index answered. |
+| Missing | The node said so, in one of the three ways above. |
+| Unreadable | The probe could not decide. The node's own words are kept in the tooltip. A node with nothing spent in its recent blocks lands here for `spentindex`, which is normal early in a sync. |
 
 Switching an index on later means reindexing the whole chain, which the page
 says when any of the four is not available.
@@ -88,12 +98,16 @@ path outside `public/` answers 404; every API endpoint reports `starting`
 rather than failing when the node is unreachable; and the sync widget renders
 in that state.
 
-**Not checked:** anything that needs a real node. No page has been rendered
-against live data, the index probes have never been run against an Evrmore
-node — so the exact wording this build returns when an index is off is
-unconfirmed, which is why "Unreadable" exists as a third state — and neither
-the wallet tab nor the peer list has been seen with real content. Nor has the
-image been built, or the page viewed at any width.
+The index readers are written against Evrmore Core's own source rather than
+guessed at: `src/rpc/rawtransaction.cpp` for `txindex`, `src/rpc/misc.cpp` for
+`addressindex` and `getspentinfo`, and `src/rpc/assets.cpp` for the
+`-assetindex` guard in `listaddressesbyasset`.
+
+**Not checked:** the page has been seen running against a real syncing node
+(the four index states, sync, peers and blocks), but the *missing* branch of
+each probe has not: no node with an index switched off has been tried. Nor has
+the wallet tab been seen with assets in it, the peer list with many peers, or
+the page at phone width.
 
 ## The logomark
 
