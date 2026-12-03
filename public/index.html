@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Evrmore Core</title>
+  <link rel="icon" href="logomark-gradient.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <img src="logomark-white.svg" alt="" class="mark">
+      <div>
+        <h1>Evrmore Core</h1>
+        <p class="sub"><span id="version">Evrmore node</span> <span id="network" class="badge" hidden></span></p>
+      </div>
+    </div>
+    <span id="pill" class="pill pill-wait">Connecting</span>
+  </header>
+
+  <main>
+    <section class="card hero">
+      <div class="hero-head">
+        <div>
+          <p class="label" id="sync-label">Synchronisation</p>
+          <p class="big"><span id="sync-pct">–</span></p>
+        </div>
+        <div class="hero-side">
+          <p class="label">Block height</p>
+          <p class="mid mono" id="height">–</p>
+          <p class="muted small" id="height-of"></p>
+        </div>
+      </div>
+      <div class="bar"><div id="bar-fill" class="bar-fill"></div></div>
+      <p class="muted small" id="sync-note">Waiting for the node.</p>
+    </section>
+
+    <div id="warnings"></div>
+
+    <section class="tiles">
+      <div class="card tile"><p class="label">Peers</p><p class="mid" id="peers">–</p><p class="muted small" id="peers-split"></p></div>
+      <div class="card tile"><p class="label">Mempool</p><p class="mid" id="mempool">–</p><p class="muted small" id="mempool-size"></p></div>
+      <div class="card tile"><p class="label">Blockchain size</p><p class="mid" id="disk">–</p><p class="muted small" id="disk-note"></p></div>
+      <div class="card tile"><p class="label">Uptime</p><p class="mid" id="uptime">–</p><p class="muted small" id="traffic"></p></div>
+    </section>
+
+    <section class="tiles two">
+      <div class="card tile">
+        <p class="label"><span class="algo">Proof of work</span></p>
+        <dl class="pairs">
+          <dt>Network hashrate</dt><dd class="mono" id="hashrate">–</dd>
+          <dt>Difficulty</dt><dd class="mono" id="difficulty">–</dd>
+        </dl>
+      </div>
+      <div class="card tile">
+        <p class="label">Indexes</p>
+        <ul class="ix" id="indexes"><li class="muted small">Checking…</li></ul>
+        <p class="muted small" id="index-note" hidden></p>
+      </div>
+    </section>
+
+    <nav class="tabs" role="tablist">
+      <button role="tab" aria-selected="true" data-tab="blocks">Latest blocks</button>
+      <button role="tab" aria-selected="false" data-tab="peers">Peers</button>
+      <button role="tab" aria-selected="false" data-tab="wallet">Wallet</button>
+      <button role="tab" aria-selected="false" data-tab="connect">Connect</button>
+    </nav>
+
+    <section class="card panel" id="tab-blocks">
+      <ol id="blocks" class="blocks"><li class="muted">Waiting for the node.</li></ol>
+    </section>
+
+    <section class="card panel" id="tab-peers" hidden>
+      <div class="scroll">
+        <table class="peers">
+          <thead><tr><th>Address</th><th>Network</th><th>Direction</th><th>Client</th><th class="num">Height</th><th class="num">Ping</th><th class="num">Connected</th></tr></thead>
+          <tbody id="peer-rows"><tr><td colspan="7" class="muted">No peers yet.</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card panel" id="tab-wallet" hidden>
+      <h2>This node's wallet</h2>
+      <p class="muted">What the node holds. This page only reads: it cannot send, sign or create an address, and it never sees a key or a seed.</p>
+      <dl class="pairs wide">
+        <dt>EVR balance</dt><dd class="mono" id="evr-balance">–</dd>
+      </dl>
+      <h2>Assets</h2>
+      <div class="scroll">
+        <table class="peers">
+          <thead><tr><th>Asset</th><th class="num">Quantity</th></tr></thead>
+          <tbody id="asset-rows"><tr><td colspan="2" class="muted">Waiting for the node.</td></tr></tbody>
+        </table>
+      </div>
+      <p class="muted small" id="asset-note" hidden></p>
+    </section>
+
+    <section class="card panel" id="tab-connect" hidden>
+      <h2>Other Evrmore nodes</h2>
+      <p class="muted">Peers reach this node on its P2P port. Forward the port on your router to accept connections from outside your network.</p>
+      <dl class="pairs wide">
+        <dt>P2P address</dt><dd><code id="p2p-addr">–</code> <button class="copy" data-copy="p2p-addr">Copy</button></dd>
+      </dl>
+      <h2>Apps on this Umbrel</h2>
+      <p class="muted">RPC is reachable from other apps on this device only, not from your network. An app installed from the same app store receives these from Umbrel automatically; something you configure by hand, such as an EvrLight seller, needs them typed in.</p>
+      <dl class="pairs wide">
+        <dt>RPC host</dt><dd><code id="rpc-host">–</code> <button class="copy" data-copy="rpc-host">Copy</button></dd>
+        <dt>RPC port</dt><dd><code id="rpc-port">–</code> <button class="copy" data-copy="rpc-port">Copy</button></dd>
+        <dt>RPC user</dt><dd><code id="rpc-user">–</code> <button class="copy" data-copy="rpc-user">Copy</button></dd>
+        <dt>RPC password</dt><dd><code id="rpc-pass">••••••••</code> <button class="copy" id="reveal">Show</button> <button class="copy" data-copy="rpc-pass">Copy</button></dd>
+      </dl>
+      <p class="muted small">This password lets anything that has it use the node's wallet. Keep <em>Require Umbrel login</em> switched on for this app, under App Settings: it is what stops a browser on your home network opening this page. Other apps installed on this Umbrel can read these credentials from here regardless.</p>
+    </section>
+  </main>
+
+  <footer class="muted small">
+    <span id="updated">Not updated yet</span> · <a href="https://evrmorecoin.org" target="_blank" rel="noopener noreferrer">evrmorecoin.org</a>
+  </footer>
+</body>
+</html>
