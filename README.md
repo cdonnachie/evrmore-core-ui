@@ -97,6 +97,12 @@ image been built, or the page viewed at any width.
 
 ## The logomark
 
-`logomark-white.svg` and `logomark-gradient.svg` are placeholders drawn for
-this page, not Evrmore's own artwork. Replace them with the project's real
-logomark before publishing.
+`logomark.svg` is Evrmore's own, taken from the
+[branding kit](https://github.com/EvrmoreOrg/Evrmore-Branding-Kit)
+(`Evrmore_Logos/SVG/evr_logo_512.svg`), used unchanged. The page's accent
+colours are that logo's gradient, `#6ADDFF` to `#06C6FF`.
+
+That repository carries no licence file, so the terms are whatever Evrmore
+intends by publishing a kit of "logos and other materials for marketing". For
+an app that represents Evrmore that is almost certainly the point, but it is
+worth a word with the project before this goes anywhere official.
