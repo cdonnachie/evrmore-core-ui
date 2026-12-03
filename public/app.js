@@ -98,13 +98,24 @@ function showStarting(message) {
   const m = /(\d+)%\s*$/.exec(message || '');
   $('sync-pct').textContent = m ? `${m[1]}%` : '…';
   setBar(m ? Number(m[1]) / 100 : null);
-  $('sync-note').textContent = message || 'The node is starting.';
+  $('sync-note').textContent = lastUpdate
+    ? `${message || 'The node is starting.'} The figures below are from ${timeOf(lastUpdate)}.`
+    : (message || 'The node is starting.');
 }
 
 function showError(message) {
   setPill('bad', 'Error');
   $('sync-note').textContent = message;
   setBar(0);
+}
+
+// A node that is busy verifying blocks stops answering for a while. It is neither starting nor
+// broken, and the figures already on the page are no longer current. Saying when they are from,
+// and dimming them, is the difference between a stale dashboard and a dishonest one.
+function showBusy(message) {
+  if (!lastUpdate) return showStarting(message);
+  setPill('wait', 'Busy');
+  $('sync-note').textContent = `${message} The figures below are from ${timeOf(lastUpdate)}.`;
 }
 
 function renderStatus(s) {
@@ -249,18 +260,27 @@ function renderWallet(w) {
 }
 
 let lastUpdate = 0;
+const timeOf = (ms) => new Date(ms).toLocaleTimeString();
+
 async function pollStatus() {
+  let current = false;
   try {
     const s = await getJson('api/status');
-    if (s.state === 'running') renderStatus(s);
+    current = s.state === 'running';
+    if (current) { renderStatus(s); lastUpdate = Date.now(); }
+    else if (s.state === 'busy') showBusy(s.message);
     else if (s.state === 'starting') showStarting(s.message);
     else showError(s.message);
-    lastUpdate = Date.now();
   } catch {
     setPill('bad', 'Offline');
     $('sync-note').textContent = 'The dashboard cannot reach its server.';
   }
-  $('updated').textContent = lastUpdate ? `Updated ${new Date(lastUpdate).toLocaleTimeString()}` : 'Not updated yet';
+  // Everything outside the hero was drawn from the last good reading. If that is not this one,
+  // it is out of date and must not be shown as though it were live.
+  document.body.classList.toggle('stale', !current && lastUpdate > 0);
+  // When the figures are stale this is the time they are from, which is the useful thing to
+  // know. It is not the time of the last attempt: a failed attempt updates nothing.
+  $('updated').textContent = lastUpdate ? `Updated ${timeOf(lastUpdate)}` : 'Not updated yet';
 }
 
 async function poll(path, render) {

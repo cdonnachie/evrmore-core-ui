@@ -30,12 +30,33 @@ const CONNECT = {
   rpcPass: RPC_PASS,
 };
 
+// How long to wait for a call. A node verifying blocks holds cs_main for long stretches and
+// simply does not answer while it does; that is a busy node, not an absent one, and the two
+// have to be told apart or the page accuses a working node of being down.
+const RPC_TIMEOUT = 15000;
+
 const BLOCKS_SHOWN = 8;
 const ASSETS_SHOWN = 100;
 
 class RpcError extends Error {
   constructor(code, message) { super(message); this.code = code; }
 }
+
+// Why a request never got an answer. AbortSignal.timeout rejects with a TimeoutError, which
+// undici may hand over directly or wrap as the cause of its own error, so both are checked.
+// Anything else is a node that is not listening at all: still starting, or not running.
+function classifyFetchError(e) {
+  const timedOut = (e && e.name === 'TimeoutError') || (e && e.cause && e.cause.name === 'TimeoutError');
+  return timedOut
+    ? new RpcError('busy', `The node did not answer within ${Math.round(RPC_TIMEOUT / 1000)} seconds. It is most likely busy verifying blocks.`)
+    : new RpcError('unreachable', 'The node is not answering yet.');
+}
+
+// A node that is still starting refuses every call with this code. The check sits in
+// CRPCTable::execute, which runs per call, so in a batch each entry gets its own refusal and
+// the batch itself succeeds. A probe has to recognise that rather than read a refused call as
+// an answer about what it asked.
+const RPC_IN_WARMUP = -28;
 
 // One JSON-RPC batch: [[method, params], ...] -> replies in the same order.
 async function rpcRaw(calls) {
@@ -46,10 +67,10 @@ async function rpcRaw(calls) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: RPC_AUTH },
       body,
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(RPC_TIMEOUT),
     });
-  } catch {
-    throw new RpcError('unreachable', 'The node is not answering yet.');
+  } catch (e) {
+    throw classifyFetchError(e);
   }
   if (res.status === 401) throw new RpcError('auth', 'The node refused the RPC credentials.');
   const text = await res.text();
@@ -75,7 +96,16 @@ async function rpcBatch(calls) {
 // Keeps each call's own outcome: for probes, where a failure is the answer.
 async function rpcSettled(calls) {
   return (await rpcRaw(calls)).map((r) =>
-    (r.error ? { ok: false, message: String(r.error.message || '') } : { ok: true, value: r.result }));
+    (r.error
+      ? { ok: false, code: r.error.code, message: String(r.error.message || '') }
+      : { ok: true, value: r.result }));
+}
+
+// Warming up is not a verdict about anything. Raising it lets the endpoint answer "starting",
+// which the page already knows how to show, and leaves nothing behind in the cache.
+function throwIfWarmingUp(replies) {
+  const warming = replies.find((r) => !r.ok && r.code === RPC_IN_WARMUP);
+  if (warming) throw new RpcError(RPC_IN_WARMUP, warming.message);
 }
 
 function peerNetwork(peer) {
@@ -90,6 +120,12 @@ async function status() {
     ['getblockchaininfo'], ['getnetworkinfo'], ['getpeerinfo'], ['getmempoolinfo'],
     ['getmininginfo'], ['uptime'], ['getnettotals'],
   ]);
+  // mediantime is the median of the last eleven blocks, not the tip's own timestamp. On a
+  // chain with fast blocks it reads minutes behind, and "Latest block 8 min ago" above a list
+  // of blocks saying 1 min ago is simply wrong. Ask the tip header for its own time, and keep
+  // mediantime only as a fallback for the moment before there is a tip to ask about.
+  const [tip] = await rpcSettled([['getblockheader', [chain.bestblockhash]]]);
+  const tipTime = tip.ok ? tip.value.time : (chain.mediantime ?? chain.time ?? null);
   const warnings = [].concat(chain.warnings || [], net.warnings || []).filter(Boolean);
   // connections_in / connections_out are newer than this node: count them instead.
   const inbound = peers.filter((p) => p.inbound).length;
@@ -104,7 +140,7 @@ async function status() {
       ibd: chain.initialblockdownload ?? null,
       sizeOnDisk: chain.size_on_disk ?? null,
       pruned: chain.pruned,
-      tipTime: chain.mediantime ?? chain.time ?? null,
+      tipTime,
     },
     node: {
       version: net.subversion,
@@ -150,8 +186,19 @@ async function latestBlocks() {
 // be asked, so there is one reader per index rather than one rule for all four. Where a
 // probe genuinely cannot decide, the answer is "unknown" with the node's own words.
 const BOGUS_TXID = '0000000000000000000000000000000000000000000000000000000000000001';
-const PROBE_ADDRESS = 'mfWxJ45yp2SFn7UciZyNpvDKrzbhyfKrY8';
+// An address whose hash160 is all zeros: nobody holds the key, so it can have no history, and
+// an empty answer is the index working rather than a coincidence. The version byte is part of
+// the address, and a node rejects another network's outright with "Invalid address", so the
+// one to ask with depends on the chain (33 on main, 111 on test and regtest).
+const PROBE_ADDRESSES = {
+  main: 'EH9uVaqWRxHuzJbroqzX18yxmeW8XVJyV9',
+  test: 'mfWxJ45yp2SFn7UciZyNpvDKrzbhyfKrY8',
+  regtest: 'mfWxJ45yp2SFn7UciZyNpvDKrzbhyfKrY8',
+};
 const PROBE_ASSET = 'INDEXPROBE';
+// listaddressesbyasset throws its own usage text, not an error about the index, when assets
+// are not active at the current height. Early in a sync that is simply too soon to ask.
+const ASSETS_NOT_DEPLOYED = 'listaddressesbyasset "asset_name"';
 // How far back to look for a transaction that spends something, for the spentindex probe.
 // A quiet chain can go a long way with nothing but coinbase transactions, so this reaches
 // much further than it sounds like it needs to. The walk is batched, so the whole range
@@ -175,11 +222,17 @@ function readTxIndex(reply) {
   return verdict('txindex', 'unknown', reply.message);
 }
 
-// getaddresstxids throws "Address index not enabled"; an empty list means it is on.
+// getaddresstxids never says "address index not enabled" to the caller. That sentence comes
+// from error() inside GetAddressIndex, which writes to debug.log and returns false; what the
+// RPC turns that false into is "No information available for address". An empty list means the
+// index is on and the probe address is simply unused, which is the whole point of using one
+// whose key cannot exist.
 function readAddressIndex(reply) {
   if (reply.ok) return verdict('addressindex', 'available');
   const said = reply.message.toLowerCase();
-  if (said.includes('not enabled')) return verdict('addressindex', 'missing', reply.message);
+  if (said.includes('no information available') || said.includes('not enabled')) {
+    return verdict('addressindex', 'missing', reply.message);
+  }
   return verdict('addressindex', 'unknown', reply.message);
 }
 
@@ -187,7 +240,12 @@ function readAddressIndex(reply) {
 // as a successful result, before it even checks its arguments. getassetdata is no use as a
 // probe, because it answers out of the asset cache whether or not -assetindex is set.
 function readAssetIndex(reply) {
-  if (!reply.ok) return verdict('assetindex', 'unknown', reply.message);
+  if (!reply.ok) {
+    return reply.message.includes(ASSETS_NOT_DEPLOYED)
+      ? verdict('assetindex', 'untested',
+        'Assets are not active at this height yet, so there is nothing to ask the index about until the node has synchronised further.')
+      : verdict('assetindex', 'unknown', reply.message);
+  }
   if (typeof reply.value === 'string') {
     return reply.value.startsWith(ASSET_INDEX_OFF)
       ? verdict('assetindex', 'missing', reply.value.replace(/^_/, ''))
@@ -247,12 +305,27 @@ async function probeSpentIndex() {
   return readSpentIndex(reply, outpoint);
 }
 
+// How long a reading is worth keeping. An index cannot be switched on without a restart and a
+// reindex, so a verdict that decided something holds for a while. One that did not must not:
+// otherwise a single bad moment -- a node still warming up, most of all -- is what the page
+// shows for the next five minutes. "Untested" is kept, because re-walking the chain every few
+// seconds to find nothing again is expensive and the answer will not have changed.
+const INDEXES_TTL = 300000;
+const INDEXES_TTL_RETRY = 15000;
+function indexesTtl(result) {
+  return result.indexes.some((ix) => ix.state === 'unknown') ? INDEXES_TTL_RETRY : INDEXES_TTL;
+}
+
 async function indexes() {
+  const [chain] = await rpcSettled([['getblockchaininfo']]);
+  throwIfWarmingUp([chain]);
+  const probeAddress = (chain.ok && PROBE_ADDRESSES[chain.value.chain]) || PROBE_ADDRESSES.main;
   const [tx, address, asset] = await rpcSettled([
     ['getrawtransaction', [BOGUS_TXID]],
-    ['getaddresstxids', [{ addresses: [PROBE_ADDRESS] }]],
+    ['getaddresstxids', [{ addresses: [probeAddress] }]],
     ['listaddressesbyasset', [PROBE_ASSET]],
   ]);
+  throwIfWarmingUp([tx, address, asset]);
   return {
     indexes: [
       readTxIndex(tx),
@@ -282,20 +355,30 @@ async function wallet() {
   };
 }
 
-// Repeated page loads and several open tabs share one RPC round per interval
+// Repeated page loads and several open tabs share one RPC round per interval. The lifetime
+// may be a function of the result, for answers that are worth keeping only if they decided
+// something; callers that arrive while a round is in flight share it whatever it turns out to
+// be. A thrown error is never kept.
 function cached(fn, ms) {
+  const lifetime = typeof ms === 'function' ? ms : () => ms;
   let at = 0;
+  let live = 0;
   let pending = null;
   return () => {
-    if (pending && Date.now() - at < ms) return pending;
+    if (pending && Date.now() - at < live) return pending;
     at = Date.now();
-    pending = fn().catch((e) => { at = 0; throw e; });
+    live = Infinity;
+    pending = fn().then(
+      (value) => { live = lifetime(value); return value; },
+      // Both: the in-flight lifetime set above would otherwise outlive the round that failed.
+      (e) => { at = 0; live = 0; throw e; },
+    );
     return pending;
   };
 }
 const cachedStatus = cached(status, 2000);
 const cachedBlocks = cached(latestBlocks, 5000);
-const cachedIndexes = cached(indexes, 300000);
+const cachedIndexes = cached(indexes, indexesTtl);
 const cachedWallet = cached(wallet, 5000);
 
 // Widgets for the umbrelOS home screen. umbreld fetches these on the app network and draws
@@ -382,8 +465,12 @@ async function api(res, fn) {
     sendJson(res, 200, await fn());
   } catch (e) {
     if (e instanceof RpcError) {
-      const starting = e.code === -28 || e.code === 'unreachable';
-      sendJson(res, 200, { state: starting ? 'starting' : 'error', message: e.message });
+      // Three different things, and the page shows each of them differently: a node that has
+      // not finished starting, one that is alive but too busy to answer, and a real failure.
+      const state = e.code === RPC_IN_WARMUP || e.code === 'unreachable' ? 'starting'
+        : e.code === 'busy' ? 'busy'
+          : 'error';
+      sendJson(res, 200, { state, message: e.message });
     } else {
       console.error(e);
       sendJson(res, 500, { state: 'error', message: 'Internal error.' });
@@ -416,4 +503,7 @@ if (require.main === module) {
   for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => process.exit(0));
 }
 
-module.exports = { readTxIndex, readAddressIndex, readAssetIndex, readSpentIndex, peerNetwork, splitUnits, server };
+module.exports = {
+  readTxIndex, readAddressIndex, readAssetIndex, readSpentIndex,
+  throwIfWarmingUp, indexesTtl, cached, classifyFetchError, peerNetwork, splitUnits, server,
+};

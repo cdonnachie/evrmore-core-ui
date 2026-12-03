@@ -9,7 +9,10 @@
 // index rather than one rule for all four.
 const test = require('node:test');
 const assert = require('node:assert');
-const { readTxIndex, readAddressIndex, readAssetIndex, readSpentIndex, peerNetwork, splitUnits } = require('./server.js');
+const {
+  readTxIndex, readAddressIndex, readAssetIndex, readSpentIndex,
+  throwIfWarmingUp, indexesTtl, cached, classifyFetchError, peerNetwork, splitUnits,
+} = require('./server.js');
 
 test('txindex is told apart by the message naming the switch', () => {
   // With the index on, the made-up transaction is simply not there.
@@ -26,9 +29,14 @@ test('txindex is told apart by the message naming the switch', () => {
   assert.equal(readTxIndex({ ok: false, message: 'Work queue depth exceeded' }).state, 'unknown');
 });
 
-test('addressindex answers with an empty list or refuses by name', () => {
+test('addressindex refuses with the message the RPC actually returns', () => {
   assert.equal(readAddressIndex({ ok: true, value: [] }).state, 'available');
-  assert.equal(readAddressIndex({ ok: false, message: 'Address index not enabled' }).state, 'missing');
+  // "address index not enabled" is written to debug.log by error() inside GetAddressIndex and
+  // never reaches the caller. This is what getaddresstxids throws when the index is off.
+  assert.equal(
+    readAddressIndex({ ok: false, message: 'No information available for address' }).state,
+    'missing',
+  );
   assert.equal(readAddressIndex({ ok: false, message: 'Work queue depth exceeded' }).state, 'unknown');
 });
 
@@ -47,6 +55,13 @@ test('assetindex refuses with a successful result, not an error', () => {
   assert.equal(readAssetIndex({ ok: false, message: 'Asset not deployed' }).state, 'unknown');
   // Any other string is not something to read as a yes.
   assert.equal(readAssetIndex({ ok: true, value: 'something else entirely' }).state, 'unknown');
+  // Before assets are active, the call throws its own usage text. That is too early to ask,
+  // not an index that answered badly.
+  const tooEarly = readAssetIndex({
+    ok: false,
+    message: 'listaddressesbyasset "asset_name" (onlytotal) (count) (start)\n\nReturns a list of all address that own the given asset',
+  });
+  assert.equal(tooEarly.state, 'untested');
 });
 
 test('spentindex is only decidable against an outpoint known to be spent', () => {
@@ -75,4 +90,59 @@ test('widget numbers carry their own unit', () => {
   assert.deepEqual(splitUnits(1500, ['B', 'kB', 'MB'], 1000), { text: '1.5', subtext: 'kB' });
   // Three figures or more lose the decimal rather than overflow the tile
   assert.deepEqual(splitUnits(250_000, ['B', 'kB', 'MB'], 1000), { text: '250', subtext: 'kB' });
+});
+
+test('a node still starting is not read as four broken indexes', () => {
+  // The warmup check runs per call, so every entry in a batch carries its own -28 and the
+  // batch itself succeeds. Reading those as verdicts is what showed all four as unreadable
+  // for five minutes after a restart.
+  const warming = { ok: false, code: -28, message: 'Loading block index...' };
+  assert.throws(
+    () => throwIfWarmingUp([{ ok: true, value: 1 }, warming]),
+    (e) => e.code === -28 && /Loading block index/.test(e.message),
+  );
+  // An ordinary refusal is the probe's answer and must still get through.
+  assert.doesNotThrow(() => throwIfWarmingUp([{ ok: false, code: -5, message: 'No such mempool transaction' }]));
+});
+
+test('an undecided reading is not kept, a decided one is', () => {
+  const settled = (states) => ({ indexes: states.map((state) => ({ state })) });
+  assert.equal(indexesTtl(settled(['available', 'available', 'available', 'available'])), 300000);
+  assert.equal(indexesTtl(settled(['available', 'missing', 'available', 'available'])), 300000);
+  // Nothing to test against is not a fault, and re-walking the chain to find that out again
+  // every few seconds would cost far more than the answer is worth.
+  assert.equal(indexesTtl(settled(['available', 'available', 'untested', 'available'])), 300000);
+  assert.equal(indexesTtl(settled(['available', 'available', 'available', 'unknown'])), 15000);
+});
+
+test('a cache round is shared, and its lifetime can depend on the result', async () => {
+  let calls = 0;
+  const once = cached(async () => ({ n: ++calls, ttl: 0 }), (v) => v.ttl);
+  const [a, b] = await Promise.all([once(), once()]);
+  assert.equal(calls, 1, 'two callers in the same round share one call');
+  assert.equal(a.n, b.n);
+  await once();
+  assert.equal(calls, 2, 'a zero lifetime is asked again');
+
+  let fails = 0;
+  const failing = cached(async () => { fails++; throw new Error('nope'); }, () => 300000);
+  await assert.rejects(failing());
+  await assert.rejects(failing());
+  assert.equal(fails, 2, 'a failure is never kept');
+});
+
+test('a node too busy to answer is not called absent', () => {
+  // AbortSignal.timeout rejects with a TimeoutError; undici may pass it on directly or wrap it
+  // as the cause of its own error. Either way the node is there, just not answering.
+  const direct = Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+  assert.equal(classifyFetchError(direct).code, 'busy');
+  const wrapped = Object.assign(new TypeError('fetch failed'), { cause: direct });
+  assert.equal(classifyFetchError(wrapped).code, 'busy');
+  assert.match(classifyFetchError(direct).message, /verifying blocks/);
+  // Nothing listening on the port is a different thing and keeps the old wording.
+  const refused = Object.assign(new TypeError('fetch failed'), {
+    cause: Object.assign(new Error('connect ECONNREFUSED'), { name: 'Error' }),
+  });
+  assert.equal(classifyFetchError(refused).code, 'unreachable');
+  assert.equal(classifyFetchError(undefined).code, 'unreachable');
 });
