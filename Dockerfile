@@ -1,7 +1,7 @@
 # Dashboard for an Evrmore Core node: plain Node.js, no npm packages.
 FROM node:22-alpine
 LABEL org.opencontainers.image.title="Evrmore Core dashboard" \
-      org.opencontainers.image.source="https://github.com/EvrmoreOrg/evrmore-core-ui" \
+      org.opencontainers.image.source="https://github.com/cdonnachie/evrmore-core-ui" \
       org.opencontainers.image.licenses="MIT"
 
 WORKDIR /app
