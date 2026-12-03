@@ -50,12 +50,13 @@ test('assetindex refuses with a successful result, not an error', () => {
 });
 
 test('spentindex is only decidable against an outpoint known to be spent', () => {
-  const outpoint = { txid: 'ab'.repeat(32), index: 1 };
+  const outpoint = { txid: 'ab'.repeat(32), index: 1, height: 1_734_000 };
   assert.equal(readSpentIndex({ ok: true, value: { txid: 'cd'.repeat(32) } }, outpoint).state, 'available');
-  // The same message means "off" only because the outpoint asked about is certainly spent.
+  // The same message means "off" only because the outpoint asked about is certainly spent,
+  // so the verdict names the block that spends it and the reader can check the claim.
   const off = readSpentIndex({ ok: false, message: 'Unable to get spent info' }, outpoint);
   assert.equal(off.state, 'missing');
-  assert.match(off.message, /which a later block spends/);
+  assert.match(off.message, /spent in block 1734000/);
   // With nothing known-spent to ask about, that message decides nothing.
   assert.equal(readSpentIndex({ ok: false, message: 'Unable to get spent info' }, null).state, 'unknown');
 });

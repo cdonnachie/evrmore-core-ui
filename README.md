@@ -63,16 +63,17 @@ is one reader per index rather than one rule for all four.
 |---|---|---|
 | `txindex` | `getrawtransaction` on a made-up txid | The message names `-txindex`. With the index on it just says "No such mempool or blockchain transaction", so the two are told apart by that switch name — and since both begin "No such", the order they are checked in matters. |
 | `addressindex` | `getaddresstxids` on an address with no history | Throws "Address index not enabled". An empty list means it is on. |
-| `spentindex` | `getspentinfo` on an outpoint a later block **is known to spend** | Throws "Unable to get spent info" — but so does a working index asked about an outpoint it has never seen. The two are only distinguishable if the outpoint is certainly spent, so the probe first walks back through recent blocks for a transaction input to ask about. |
+| `spentindex` | `getspentinfo` on an outpoint a later block **is known to spend** | Throws "Unable to get spent info" — but so does a working index asked about an outpoint it has never seen. The two are only distinguishable if the outpoint is certainly spent, so the probe first walks back through recent blocks for a transaction input to ask about. A quiet chain can run a long way with nothing but coinbase transactions, so it looks back 2,000 blocks, fetched a hundred at a time. |
 | `assetindex` | `listaddressesbyasset` | Does not throw at all. It **returns a sentence** saying the call is not functional without `-assetindex`, as a successful result, before it even checks its arguments. `getassetdata` is no use here: it answers out of the asset cache whether or not the index is set. |
 
-Three states, because two of these probes can genuinely fail to decide:
+Four states, because a probe can fail to decide for two quite different reasons:
 
 | State | What it means |
 |---|---|
 | Available | The index answered. |
 | Missing | The node said so, in one of the three ways above. |
-| Unreadable | The probe could not decide. The node's own words are kept in the tooltip. A node with nothing spent in its recent blocks lands here for `spentindex`, which is normal early in a sync. |
+| Untested | There was nothing on the chain to test against — only `spentindex` can land here, on a chain where nothing has been spent in the last 2,000 blocks. Nothing is wrong, and the page does not colour it as though something were. |
+| Unreadable | The probe got an answer it could not interpret. The node's own words are kept in the tooltip. |
 
 Switching an index on later means reindexing the whole chain, which the page
 says when any of the four is not available.

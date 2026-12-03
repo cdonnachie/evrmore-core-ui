@@ -195,7 +195,12 @@ function renderBlocks(blocks) {
 
 // The indexes EvrLight reads. "Unknown" is a real answer: the node said something that does
 // not clearly mean the index is off, and guessing either way would be worse than saying so.
-const INDEX_STATE_WORDS = { available: 'Available', missing: 'Missing', unknown: 'Unreadable' };
+const INDEX_STATE_WORDS = {
+  available: 'Available',
+  missing: 'Missing',
+  untested: 'Untested',
+  unknown: 'Unreadable',
+};
 
 function renderIndexes(data) {
   const list = data && Array.isArray(data.indexes) ? data.indexes : [];
@@ -212,12 +217,17 @@ function renderIndexes(data) {
     li.append(name, state);
     return li;
   }));
-  const bad = list.filter((ix) => ix.state !== 'available');
+  // "Untested" is not a fault and must not be read as one: there was simply nothing on the
+  // chain to test that index against yet.
+  const bad = list.filter((ix) => ix.state === 'missing' || ix.state === 'unknown');
+  const untested = list.filter((ix) => ix.state === 'untested');
   const note = $('index-note');
-  note.hidden = bad.length === 0;
+  note.hidden = bad.length === 0 && untested.length === 0;
   note.textContent = bad.length
     ? 'EvrLight needs all four. Switching one on means reindexing the whole chain, so turn it on before the node has caught up if you can.'
-    : '';
+    : untested.length
+      ? 'Nothing is wrong: the chain has not given this one anything to test against yet. Hover it for the detail.'
+      : '';
 }
 
 function renderWallet(w) {

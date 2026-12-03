@@ -153,7 +153,11 @@ const BOGUS_TXID = '000000000000000000000000000000000000000000000000000000000000
 const PROBE_ADDRESS = 'mfWxJ45yp2SFn7UciZyNpvDKrzbhyfKrY8';
 const PROBE_ASSET = 'INDEXPROBE';
 // How far back to look for a transaction that spends something, for the spentindex probe.
-const SPENT_PROBE_BLOCKS = 25;
+// A quiet chain can go a long way with nothing but coinbase transactions, so this reaches
+// much further than it sounds like it needs to. The walk is batched, so the whole range
+// costs a handful of requests rather than one per block.
+const SPENT_PROBE_BLOCKS = 2000;
+const SPENT_PROBE_BATCH = 100;
 const SPENT_PROBE_TXS = 5;
 // Returned by listaddressesbyasset and listassetbalancesbyaddress, as a successful result
 // rather than an error, when the node was started without -assetindex.
@@ -199,21 +203,28 @@ function readSpentIndex(reply, outpoint) {
   if (reply.ok) return verdict('spentindex', 'available');
   if (!outpoint) return verdict('spentindex', 'unknown', reply.message);
   return verdict('spentindex', 'missing',
-    `${reply.message} \u2014 asked about ${outpoint.txid}:${outpoint.index}, which a later block spends.`);
+    `${reply.message} \u2014 asked about ${outpoint.txid}:${outpoint.index}, spent in block ${outpoint.height}.`);
 }
 
 // A transaction input from a recent block: an outpoint the chain itself proves was spent.
+// Blocks are fetched a batch at a time, newest first, because most of them on a quiet chain
+// hold nothing but their coinbase and are discarded without a second request.
 async function findSpentOutpoint() {
-  const [height] = await rpcBatch([['getblockcount']]);
-  for (let h = height, tried = 0; h > 0 && tried < SPENT_PROBE_BLOCKS; h--, tried++) {
-    const [hash] = await rpcBatch([['getblockhash', [h]]]);
-    const [block] = await rpcBatch([['getblock', [hash]]]);
-    // The first transaction in a block is the coinbase, which spends nothing.
-    for (const txid of (block.tx || []).slice(1, 1 + SPENT_PROBE_TXS)) {
-      const [tx] = await rpcSettled([['getrawtransaction', [txid, 1]]]);
-      if (!tx.ok) continue;
-      const vin = (tx.value.vin || []).find((i) => i.txid);
-      if (vin) return { txid: vin.txid, index: vin.vout };
+  const [tip] = await rpcBatch([['getblockcount']]);
+  const lowest = Math.max(1, tip - SPENT_PROBE_BLOCKS + 1);
+  for (let top = tip; top >= lowest; top -= SPENT_PROBE_BATCH) {
+    const heights = [];
+    for (let h = top; h >= lowest && heights.length < SPENT_PROBE_BATCH; h--) heights.push(h);
+    const hashes = await rpcBatch(heights.map((h) => ['getblockhash', [h]]));
+    const blocks = await rpcBatch(hashes.map((hash) => ['getblock', [hash]]));
+    for (const block of blocks) {
+      // The first transaction in a block is the coinbase, which spends nothing.
+      for (const txid of (block.tx || []).slice(1, 1 + SPENT_PROBE_TXS)) {
+        const [tx] = await rpcSettled([['getrawtransaction', [txid, 1]]]);
+        if (!tx.ok) continue;
+        const vin = (tx.value.vin || []).find((i) => i.txid);
+        if (vin) return { txid: vin.txid, index: vin.vout, height: block.height };
+      }
     }
   }
   return null;
@@ -227,8 +238,10 @@ async function probeSpentIndex() {
     return verdict('spentindex', 'unknown', e instanceof RpcError ? e.message : 'Could not look for a spend to test with.');
   }
   if (!outpoint) {
-    return verdict('spentindex', 'unknown',
-      `No transaction in the last ${SPENT_PROBE_BLOCKS} blocks spends anything, so there is nothing to test the index with yet.`);
+    // Nothing is wrong: a chain this quiet has given the probe nothing to ask about. That is
+    // a different thing from an index that answered badly, and reads differently on the page.
+    return verdict('spentindex', 'untested',
+      `Nothing in the last ${SPENT_PROBE_BLOCKS.toLocaleString('en-US')} blocks spends anything, so there is no way to test this index yet. It will settle once the chain sees a transaction.`);
   }
   const [reply] = await rpcSettled([['getspentinfo', [outpoint]]]);
   return readSpentIndex(reply, outpoint);
