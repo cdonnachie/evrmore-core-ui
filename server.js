@@ -9,6 +9,9 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
+const dns = require('node:dns').promises;
+const geo = require('./geo');
 
 const PORT = Number(process.env.PORT || 3000);
 const RPC_URL = `http://${process.env.RPC_HOST || '127.0.0.1'}:${process.env.RPC_PORT || 18819}/`;
@@ -59,7 +62,7 @@ function classifyFetchError(e) {
 const RPC_IN_WARMUP = -28;
 
 // One JSON-RPC batch: [[method, params], ...] -> replies in the same order.
-async function rpcRaw(calls) {
+async function rpcRaw(calls, timeoutMs = RPC_TIMEOUT) {
   const body = JSON.stringify(calls.map(([method, params = []], id) => ({ jsonrpc: '1.0', id, method, params })));
   let res;
   try {
@@ -67,7 +70,7 @@ async function rpcRaw(calls) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: RPC_AUTH },
       body,
-      signal: AbortSignal.timeout(RPC_TIMEOUT),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (e) {
     throw classifyFetchError(e);
@@ -86,8 +89,8 @@ async function rpcRaw(calls) {
 }
 
 // Throws on the first call that failed: for calls that are all expected to work.
-async function rpcBatch(calls) {
-  return (await rpcRaw(calls)).map((r) => {
+async function rpcBatch(calls, timeoutMs) {
+  return (await rpcRaw(calls, timeoutMs)).map((r) => {
     if (r.error) throw new RpcError(r.error.code, r.error.message);
     return r.result;
   });
@@ -129,6 +132,13 @@ async function status() {
   const warnings = [].concat(chain.warnings || [], net.warnings || []).filter(Boolean);
   // connections_in / connections_out are newer than this node: count them instead.
   const inbound = peers.filter((p) => p.inbound).length;
+  // Where this node is: the public address most peers say they see it at
+  const seen = new Map();
+  for (const p of peers) if (p.addrlocal) seen.set(p.addrlocal, (seen.get(p.addrlocal) || 0) + 1);
+  const candidates = [...seen.entries()].sort((a, b) => b[1] - a[1]).map(([a]) => a)
+    .concat((net.localaddresses || []).map((a) => (a.address.includes(':') ? `[${a.address}]` : a.address)));
+  let home = null;
+  for (const a of candidates) if ((home = geo.placeOf(a))) break;
   return {
     state: 'running',
     chain: {
@@ -153,6 +163,7 @@ async function status() {
       localAddresses: (net.localaddresses || []).map((a) => `${a.address}:${a.port}`),
       bytesSent: totals.totalbytessent,
       bytesRecv: totals.totalbytesrecv,
+      home,
     },
     mempool: { txs: mempool.size, bytes: mempool.bytes, usage: mempool.usage, maxUsage: mempool.maxmempool ?? null },
     mining: { difficulty: mining.difficulty, hashrate: mining.networkhashps },
@@ -167,6 +178,7 @@ async function status() {
       since: p.conntime,
       sent: p.bytessent,
       recv: p.bytesrecv,
+      place: geo.placeOf(p.addr),
     })),
     warnings,
   };
@@ -355,6 +367,262 @@ async function wallet() {
   };
 }
 
+// Charts: the headers of the last 7 days, read once and then extended as blocks arrive
+const SPACING = 60; // one block a minute
+const DAY = 86400;
+const KEEP = 7 * DAY;
+const RANGES = { '24h': { span: DAY, bucket: 1800 }, '7d': { span: 7 * DAY, bucket: 7200 } };
+const CHUNK = 1000;
+let history = []; // [{height, hash, time, diff}] by height
+let syncing = null;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function readHeaders(from, to) {
+  const heights = [];
+  for (let h = from; h <= to; h++) heights.push(h);
+  const hashes = await rpcBatch(heights.map((h) => ['getblockhash', [h]]), 60000);
+  const headers = await rpcBatch(hashes.map((hash) => ['getblockheader', [hash]]), 60000);
+  return headers.map((b) => ({ height: b.height, hash: b.hash, time: b.time, diff: b.difficulty }));
+}
+
+async function syncHistory() {
+  const [tip] = await rpcBatch([['getblockcount']]);
+  // A reorg replaced the newest blocks: drop them and read them again
+  while (history.length) {
+    const last = history[history.length - 1];
+    const [hash] = last.height <= tip ? await rpcBatch([['getblockhash', [last.height]]]) : [null];
+    if (hash === last.hash) break;
+    history.splice(Math.max(0, history.length - 100));
+  }
+  const next = history.length ? history[history.length - 1].height + 1 : tip + 1;
+  if (tip - next > KEEP / SPACING) history = []; // more than 7 days of blocks behind: start again
+  for (let h = history.length ? next : tip + 1; h <= tip; h += CHUNK) {
+    history.push(...await readHeaders(h, Math.min(tip, h + CHUNK - 1)));
+  }
+  // Back to 7 days before the tip, a chunk at a time so the shorter range is ready first. The
+  // chart's first bucket starts at a bucket boundary up to one bucket earlier, plus an hour for
+  // block times that run behind the clock.
+  const keepFrom = () => (history.length ? history[history.length - 1].time - KEEP - RANGES['7d'].bucket : 0);
+  if (!history.length) history = await readHeaders(Math.max(0, tip - CHUNK + 1), tip);
+  while (history[0].height > 0 && history[0].time > keepFrom()) {
+    const to = history[0].height - 1;
+    history.unshift(...await readHeaders(Math.max(0, to - CHUNK + 1), to));
+  }
+  const cut = history.findIndex((p) => p.time >= keepFrom() - 3600);
+  if (cut > 0) history.splice(0, cut);
+}
+
+function refreshHistory() {
+  if (!syncing) syncing = syncHistory().finally(() => { syncing = null; });
+  return syncing;
+}
+
+async function charts(rangeName) {
+  const [chain] = await rpcBatch([['getblockchaininfo']]);
+  if (chain.initialblockdownload || chain.blocks < chain.headers - 1) return { state: 'syncing' };
+  // The first read of 7 days takes a while; answer with what is there after a few seconds
+  const done = await Promise.race([refreshHistory().then(() => true, () => false), sleep(4000).then(() => false)]);
+  const { span, bucket } = RANGES[rangeName];
+  // Whole buckets only, ending at the last boundary before now
+  const end = Math.floor(Date.now() / 1000 / bucket) * bucket;
+  const start = end - span;
+  const covered = history.length > 0 && (done || history[0].time <= start || history[0].height === 0);
+  if (!covered) {
+    const reached = history.length ? end - history[0].time : 0;
+    return { state: 'loading', progress: Math.max(0, Math.min(0.99, reached / span)) };
+  }
+  const buckets = [];
+  for (let t = start; t < end; t += bucket) buckets.push({ t, blocks: 0, work: 0, diff: 0 });
+  for (const p of history) {
+    if (p.time < start || p.time >= end) continue;
+    const b = buckets[Math.floor((p.time - start) / bucket)];
+    b.blocks++;
+    b.work += p.diff * 2 ** 32; // work of a block at difficulty 1 is 2^32 hashes
+    b.diff += p.diff;
+  }
+  return {
+    state: 'running',
+    range: rangeName,
+    bucket,
+    targetSpacing: SPACING,
+    buckets: buckets.map((b) => ({
+      t: b.t, blocks: b.blocks, hashrate: b.work / bucket, difficulty: b.blocks ? b.diff / b.blocks : null,
+    })),
+  };
+}
+
+// Settings page: writes SETTINGS_DIR/settings.conf, which the node image reads at each start,
+// then stops the node over RPC; its entrypoint starts it again with the new settings. The
+// indexes are not here: EvrLight needs all four, so the node image keeps them on.
+const SETTINGS_DIR = process.env.SETTINGS_DIR || '';
+const SETTINGS_FILE = SETTINGS_DIR && path.join(SETTINGS_DIR, 'settings.conf');
+// Only requests from these may change settings: comma-separated host names, or `gateway` for the
+// container's default gateway. On umbrelOS the proxy with the login runs on the host, so its
+// requests arrive from the gateway; other containers on the shared network connect from their
+// own addresses, without the login.
+const TRUSTED_PROXY = (process.env.TRUSTED_PROXY || '').split(',').map((s) => s.trim()).filter(Boolean);
+const MEMORY_MIB = Math.floor(os.totalmem() / 2 ** 20);
+const SETTINGS = [
+  { key: 'listen', bool: true, def: 1 },
+  { key: 'maxconnections', min: 8, max: 1000, def: 125 },
+  { key: 'maxuploadtarget', min: 0, max: 10_000_000, def: 0 },
+  { key: 'blocksonly', bool: true, def: 0 },
+  // The node image's user.conf starts at 1000 MiB
+  { key: 'dbcache', min: 100, max: Math.max(1000, Math.floor(MEMORY_MIB / 2)), def: 1000 },
+  { key: 'maxmempool', min: 5, max: 2000, def: 300 },
+];
+
+function readSettings() {
+  const values = Object.fromEntries(SETTINGS.map((s) => [s.key, s.def]));
+  let saved = false;
+  try {
+    for (const line of fs.readFileSync(SETTINGS_FILE, 'utf8').split('\n')) {
+      const m = /^([a-z]+)=(\d+)$/.exec(line.trim());
+      if (m && m[1] in values) values[m[1]] = Number(m[2]);
+    }
+    saved = true;
+  } catch { /* not saved yet: the defaults apply */ }
+  return { values, saved };
+}
+
+function settingsInfo() {
+  if (!SETTINGS_FILE) return { enabled: false };
+  const { values, saved } = readSettings();
+  return {
+    enabled: true,
+    saved,
+    values,
+    limits: Object.fromEntries(SETTINGS.map((s) => [s.key, s.bool ? { bool: true, def: s.def } : { min: s.min, max: s.max, def: s.def }])),
+    memoryMib: MEMORY_MIB,
+  };
+}
+
+// Returns an error message, or null after the settings are written and the node told to stop
+async function saveSettings(input) {
+  if (!input || typeof input !== 'object') return 'Expected the settings as JSON.';
+  const lines = ['# Written by the dashboard\'s Settings page. Read by the node at each start.'];
+  for (const s of SETTINGS) {
+    const v = input[s.key];
+    if (s.bool ? v !== 0 && v !== 1 : !Number.isInteger(v) || v < s.min || v > s.max) {
+      return s.bool ? `${s.key} must be on or off.` : `${s.key} must be a whole number from ${s.min} to ${s.max}.`;
+    }
+    lines.push(`${s.key}=${v}`);
+  }
+  const tmp = `${SETTINGS_FILE}.tmp`;
+  try {
+    fs.writeFileSync(tmp, lines.join('\n') + '\n', { mode: 0o644 });
+    fs.renameSync(tmp, SETTINGS_FILE);
+  } catch (e) {
+    if (e.code === 'EACCES' || e.code === 'EPERM') return `The settings folder cannot be written (${SETTINGS_DIR}). Restarting the app fixes this.`;
+    throw e;
+  }
+  await rpcBatch([['stop']]);
+  return null;
+}
+
+// The IPv4 default gateway, from the kernel's routing table (little-endian hex)
+function defaultGateway() {
+  try {
+    for (const line of fs.readFileSync('/proc/net/route', 'utf8').split('\n').slice(1)) {
+      const [, dest, gw] = line.trim().split(/\s+/);
+      if (dest === '00000000' && gw && gw !== '00000000') {
+        const n = parseInt(gw, 16);
+        return [n & 255, (n >>> 8) & 255, (n >>> 16) & 255, n >>> 24].join('.');
+      }
+    }
+  } catch { /* not Linux */ }
+  return null;
+}
+
+async function trustedClient(req) {
+  if (!TRUSTED_PROXY.length) return true;
+  const peer = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+  for (const name of TRUSTED_PROXY) {
+    if (name === 'gateway') {
+      if (peer === defaultGateway()) return true;
+      continue;
+    }
+    try {
+      const addrs = await dns.lookup(name, { all: true });
+      if (addrs.some((a) => a.address.replace(/^::ffff:/, '') === peer)) return true;
+    } catch { /* not on this network */ }
+  }
+  return false;
+}
+
+async function settingsPost(req, res) {
+  if (!SETTINGS_FILE) return sendJson(res, 404, { error: 'Settings are not enabled.' });
+  // A form on another site cannot send JSON, and a script there is stopped by the Origin check
+  const origin = req.headers.origin;
+  if (!/^application\/json\b/.test(req.headers['content-type'] || '')
+      || (origin && (() => { try { return new URL(origin).host !== req.headers.host; } catch { return true; } })())) {
+    return sendJson(res, 403, { error: 'Refused.' });
+  }
+  if (!await trustedClient(req)) return sendJson(res, 403, { error: 'Settings can only be changed through the app\'s own page.' });
+  let body = '';
+  for await (const chunk of req) {
+    body += chunk;
+    if (body.length > 4096) return sendJson(res, 413, { error: 'Too large.' });
+  }
+  let input;
+  try { input = JSON.parse(body); } catch { input = null; }
+  try {
+    const error = await saveSettings(input);
+    sendJson(res, error ? 400 : 200, error ? { error } : { ok: true });
+  } catch (e) {
+    console.error(e);
+    sendJson(res, 500, { error: e instanceof RpcError ? `Saved, but the node could not be restarted: ${e.message}` : 'The settings could not be saved.' });
+  }
+}
+
+// Live updates: one long-poll on the node for every open page, passed on as server-sent events
+const clients = new Set();
+const MAX_CLIENTS = 64;
+
+function broadcast(event, data) {
+  const msg = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const res of clients) res.write(msg);
+}
+
+async function watchBlocks() {
+  let tip = null;
+  for (;;) {
+    try {
+      if (!tip) [tip] = await rpcBatch([['getbestblockhash']]);
+      // Returns when the tip changes, or with the current tip after 30 s. Evrmore's version takes
+      // no block hash, so a block found between two calls is noticed at the next return.
+      const [block] = await rpcBatch([['waitfornewblock', [30000]]], 45000);
+      if (block && block.hash && block.hash !== tip) {
+        tip = block.hash;
+        cachedStatus.invalidate();
+        cachedBlocks.invalidate();
+        for (const c of Object.values(cachedCharts)) c.invalidate();
+        broadcast('block', { height: block.height, hash: block.hash });
+      }
+      // While syncing blocks arrive many times a second; one event a second is plenty
+      await sleep(1000);
+    } catch {
+      tip = null;
+      await sleep(5000);
+    }
+  }
+}
+
+function events(req, res) {
+  if (clients.size >= MAX_CLIENTS) return send(res, 503, 'text/plain', 'Too many open pages');
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Accel-Buffering': 'no',
+    ...SECURITY_HEADERS,
+  });
+  res.write('retry: 5000\n\n');
+  clients.add(res);
+  // Proxies close connections that stay silent for too long
+  const ping = setInterval(() => res.write(': ping\n\n'), 25000);
+  req.on('close', () => { clearInterval(ping); clients.delete(res); });
+}
+
 // Repeated page loads and several open tabs share one RPC round per interval. The lifetime
 // may be a function of the result, for answers that are worth keeping only if they decided
 // something; callers that arrive while a round is in flight share it whatever it turns out to
@@ -364,7 +632,7 @@ function cached(fn, ms) {
   let at = 0;
   let live = 0;
   let pending = null;
-  return () => {
+  const get = () => {
     if (pending && Date.now() - at < live) return pending;
     at = Date.now();
     live = Infinity;
@@ -375,11 +643,15 @@ function cached(fn, ms) {
     );
     return pending;
   };
+  // A new block makes the cached round out of date
+  get.invalidate = () => { at = 0; live = 0; };
+  return get;
 }
 const cachedStatus = cached(status, 2000);
 const cachedBlocks = cached(latestBlocks, 5000);
 const cachedIndexes = cached(indexes, indexesTtl);
 const cachedWallet = cached(wallet, 5000);
+const cachedCharts = Object.fromEntries(Object.keys(RANGES).map((r) => [r, cached(() => charts(r), 5000)]));
 
 // Widgets for the umbrelOS home screen. umbreld fetches these on the app network and draws
 // them; `text` and `subtext` of a four-stats item are a value and its unit. Node facts only:
@@ -433,7 +705,7 @@ async function widgetSync() {
 const PUBLIC = path.join(__dirname, 'public');
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
-  '.svg': 'image/svg+xml', '.png': 'image/png', '.ttf': 'font/ttf', '.txt': 'text/plain; charset=utf-8',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.ttf': 'font/ttf', '.json': 'application/json', '.txt': 'text/plain; charset=utf-8',
 };
 // Only the files present at start are served; nothing outside public/ can be named in a URL
 const FILES = new Map();
@@ -480,7 +752,11 @@ async function api(res, fn) {
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
+  if (req.method === 'POST' && url.pathname === '/api/settings') return settingsPost(req, res);
   if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'text/plain', 'Method not allowed');
+  if (url.pathname === '/api/settings') return sendJson(res, 200, settingsInfo());
+  if (url.pathname === '/api/events') return events(req, res);
+  if (url.pathname === '/api/charts') return api(res, cachedCharts[url.searchParams.get('range')] || cachedCharts['24h']);
   if (url.pathname === '/api/status') return api(res, cachedStatus);
   if (url.pathname === '/api/blocks') return api(res, cachedBlocks);
   if (url.pathname === '/api/indexes') return api(res, cachedIndexes);
@@ -492,13 +768,27 @@ const server = http.createServer((req, res) => {
   if (!file) return send(res, 404, 'text/plain', 'Not found');
   const type = TYPES[path.extname(file)] || 'application/octet-stream';
   // Page code is revalidated so an updated image takes effect at once; fonts and logos rarely change
-  const cache = /\.(ttf|svg)$/.test(file) ? 'public, max-age=86400' : 'no-cache';
+  const cache = /\.(ttf|svg)$|globe-land\.json$/.test(file) ? 'public, max-age=86400' : 'no-cache';
   send(res, 200, type, fs.readFileSync(file), { 'Cache-Control': cache });
 });
 
 // Required by the tests, which exercise the pure parts without binding a port.
 if (require.main === module) {
+  // Started as root (the Umbrel app does this), only to hand the settings folder to the user the
+  // server runs as: an app update has Docker create a new folder, owned by root. Then drops to it.
+  if (process.getuid && process.getuid() === 0) {
+    const [uid, gid] = (process.env.RUN_AS || '1000:1000').split(':').map(Number);
+    if (SETTINGS_DIR) {
+      fs.mkdirSync(SETTINGS_DIR, { recursive: true });
+      fs.chownSync(SETTINGS_DIR, uid, gid);
+      try { fs.chownSync(SETTINGS_FILE, uid, gid); } catch { /* not saved yet */ }
+    }
+    process.setgroups([]);
+    process.setgid(gid);
+    process.setuid(uid);
+  }
   server.listen(PORT, () => console.log(`Evrmore Core dashboard on port ${PORT}, node RPC at ${RPC_URL}`));
+  watchBlocks();
   // Node as PID 1 ignores SIGTERM unless told otherwise; nothing here needs flushing
   for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => process.exit(0));
 }

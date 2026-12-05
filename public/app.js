@@ -57,6 +57,22 @@ function setPill(kind, text) {
   pill.textContent = text;
 }
 
+// Top line of the globe card: "Running for 20 hours"
+function setState(kind, word, extra = '') {
+  $('state-dot').className = `dot ${kind}`;
+  $('state-word').textContent = word;
+  $('state-for').textContent = extra;
+}
+
+function fmtLong(s) {
+  const units = [[86400, 'day'], [3600, 'hour'], [60, 'minute']];
+  for (const [n, name] of units) {
+    const v = Math.floor(s / n);
+    if (v >= 1) return `${v} ${name}${v === 1 ? '' : 's'}`;
+  }
+  return 'less than a minute';
+}
+
 function setBar(fraction) {
   const fill = $('bar-fill');
   if (fraction == null) { fill.classList.add('indeterminate'); fill.style.width = ''; return; }
@@ -94,9 +110,10 @@ function placeholder(tbody, span, text) {
 // While the node starts, RPC returns its start-up message; a trailing "N%" drives the bar
 function showStarting(message) {
   setPill('wait', 'Starting');
-  $('sync-label').textContent = 'Starting';
+  setState('', 'Starting');
   const m = /(\d+)%\s*$/.exec(message || '');
-  $('sync-pct').textContent = m ? `${m[1]}%` : '…';
+  $('sync-word').textContent = 'Starting';
+  $('sync-pct').textContent = m ? `${m[1]}%` : '';
   setBar(m ? Number(m[1]) / 100 : null);
   $('sync-note').textContent = lastUpdate
     ? `${message || 'The node is starting.'} The figures below are from ${timeOf(lastUpdate)}.`
@@ -105,6 +122,7 @@ function showStarting(message) {
 
 function showError(message) {
   setPill('bad', 'Error');
+  setState('bad', 'Error');
   $('sync-note').textContent = message;
   setBar(0);
 }
@@ -115,6 +133,7 @@ function showError(message) {
 function showBusy(message) {
   if (!lastUpdate) return showStarting(message);
   setPill('wait', 'Busy');
+  setState('', 'Busy');
   $('sync-note').textContent = `${message} The figures below are from ${timeOf(lastUpdate)}.`;
 }
 
@@ -133,17 +152,23 @@ function renderStatus(s) {
   else if (synced) setPill('ok', 'Synchronised');
   else setPill('sync', 'Synchronising');
 
+  if (!node.active) setState('bad', 'Network off');
+  else setState(synced ? 'ok' : 'sync', 'Running', `for ${fmtLong(node.uptime)}`);
+
   const pct = synced ? 100 : (chain.progress || 0) * 100;
-  $('sync-label').textContent = 'Synchronisation';
+  $('sync-word').textContent = synced ? 'Synchronised' : 'Synchronising';
   $('sync-pct').textContent = synced ? '100%' : `${pct >= 99.99 ? 99.99 : pct.toFixed(2)}%`;
   setBar(synced ? 1 : chain.progress);
-  $('height').textContent = fmtInt(chain.blocks);
-  $('height-of').textContent = synced ? 'Up to date' : `of ${fmtInt(chain.headers)} headers`;
-  $('sync-note').textContent = chain.tipTime
-    ? (synced
-      ? `Latest block ${fmtAgo(chain.tipTime)}.`
-      : `Verifying blocks. The latest block so far is from ${new Date(chain.tipTime * 1000).toLocaleDateString()}.`)
-    : 'Verifying blocks.';
+  $('sync-note').textContent = !chain.tipTime ? `Block ${fmtInt(chain.blocks)} of ${fmtInt(chain.headers)}`
+    : synced
+      ? `Block ${fmtInt(chain.blocks)} · latest block ${fmtAgo(chain.tipTime)}`
+      : `Block ${fmtInt(chain.blocks)} of ${fmtInt(chain.headers)} · verifying blocks from ${new Date(chain.tipTime * 1000).toLocaleDateString()}`;
+
+  const placed = s.peers.filter((p) => p.place).map((p) => ({ ...p.place, inbound: p.inbound }));
+  if (window.nodeGlobe) window.nodeGlobe.update(node.home, placed);
+  const off = s.peers.length - placed.length;
+  $('globe-note').textContent = !s.peers.length ? ''
+    : `${placed.length} of ${s.peers.length} peers on the map${off ? ` · ${off} not located (Tor or private)` : ''}`;
 
   $('peers').textContent = fmtInt(node.connections);
   $('peers-split').textContent = `${fmtInt(node.inbound)} in · ${fmtInt(node.outbound)} out`;
@@ -200,8 +225,10 @@ function renderBlocks(blocks) {
     when.className = 'when small';
     when.textContent = `${b.txs == null ? '' : `${fmtInt(b.txs)} tx · `}${fmtAgo(b.time)}`;
     li.append(h, hash, when);
+    if (b.hash === newHash) li.className = 'new';
     return li;
   }));
+  newHash = null; // highlight once, not again on the next poll
 }
 
 // The indexes EvrLight reads. "Unknown" is a real answer: the node said something that does
@@ -280,7 +307,30 @@ async function pollStatus() {
   document.body.classList.toggle('stale', !current && lastUpdate > 0);
   // When the figures are stale this is the time they are from, which is the useful thing to
   // know. It is not the time of the last attempt: a failed attempt updates nothing.
-  $('updated').textContent = lastUpdate ? `Updated ${timeOf(lastUpdate)}` : 'Not updated yet';
+  showUpdated();
+}
+
+function showUpdated() {
+  const when = lastUpdate ? `Updated ${timeOf(lastUpdate)}` : 'Not updated yet';
+  $('updated').textContent = live ? `Live · ${when}` : when;
+  $('updated').classList.toggle('live', live);
+}
+
+// Live updates: the server sends an event the moment the node accepts a block
+let live = false;
+let newHash = null;
+function connectEvents() {
+  if (!window.EventSource) return;
+  const es = new EventSource('api/events');
+  es.onopen = () => { live = true; showUpdated(); };
+  es.onerror = () => { live = false; showUpdated(); }; // EventSource reconnects by itself
+  es.addEventListener('block', (e) => {
+    try { newHash = JSON.parse(e.data).hash; } catch { newHash = null; }
+    pollStatus();
+    pollBlocks();
+    if (window.nodeGlobe) window.nodeGlobe.block();
+    if (window.nodeCharts) window.nodeCharts.block();
+  });
 }
 
 async function poll(path, render) {
@@ -349,7 +399,10 @@ pollBlocks();
 pollIndexes();
 pollWallet();
 loadConnect();
+connectEvents();
 setInterval(pollStatus, STATUS_MS);
-setInterval(pollBlocks, BLOCKS_MS);
+// Without live updates the list is polled; with them this only catches up after a reconnect
+setInterval(() => { if (!live) pollBlocks(); }, BLOCKS_MS);
+setInterval(() => { if (live) pollBlocks(); }, BLOCKS_MS * 8);
 setInterval(pollIndexes, INDEX_MS);
 setInterval(pollWallet, WALLET_MS);

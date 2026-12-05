@@ -5,7 +5,8 @@ LABEL org.opencontainers.image.title="Evrmore Core dashboard" \
       org.opencontainers.image.licenses="MIT"
 
 WORKDIR /app
-COPY server.js ./
+COPY server.js geo.js ./
+COPY geo ./geo
 COPY public ./public
 
 ENV NODE_ENV=production PORT=3000

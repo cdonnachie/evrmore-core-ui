@@ -6,7 +6,10 @@
   <title>Evrmore Core</title>
   <link rel="icon" href="logomark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
+  <script src="globe.js" defer></script>
   <script src="app.js" defer></script>
+  <script src="charts.js" defer></script>
+  <script src="settings.js" defer></script>
 </head>
 <body>
   <header class="top">
@@ -22,19 +25,17 @@
 
   <main>
     <section class="card hero">
-      <div class="hero-head">
-        <div>
-          <p class="label" id="sync-label">Synchronisation</p>
-          <p class="big"><span id="sync-pct">–</span></p>
-        </div>
-        <div class="hero-side">
-          <p class="label">Block height</p>
-          <p class="mid mono" id="height">–</p>
-          <p class="muted small" id="height-of"></p>
+      <canvas id="globe" class="globe" role="img" aria-label="Globe with a line from this node to each peer"></canvas>
+      <div class="hero-body">
+        <p class="hero-state"><span id="state-dot" class="dot"></span><span id="state-word">Connecting</span> <span id="state-for" class="muted"></span></p>
+        <div class="hero-foot">
+          <p class="label" id="sync-label">Blockchain</p>
+          <p class="big"><span id="sync-word">Waiting</span> <span id="sync-pct" class="muted"></span></p>
+          <div class="bar"><div id="bar-fill" class="bar-fill"></div></div>
+          <p class="muted small" id="sync-note">Waiting for the node.</p>
         </div>
       </div>
-      <div class="bar"><div id="bar-fill" class="bar-fill"></div></div>
-      <p class="muted small" id="sync-note">Waiting for the node.</p>
+      <p class="globe-note small muted" id="globe-note"></p>
     </section>
 
     <div id="warnings"></div>
@@ -48,7 +49,7 @@
 
     <section class="tiles two">
       <div class="card tile">
-        <p class="label"><span class="algo">Proof of work</span></p>
+        <p class="label">Mining <span class="algo">EvrProgPow</span></p>
         <dl class="pairs">
           <dt>Network hashrate</dt><dd class="mono" id="hashrate">–</dd>
           <dt>Difficulty</dt><dd class="mono" id="difficulty">–</dd>
@@ -63,13 +64,44 @@
 
     <nav class="tabs" role="tablist">
       <button role="tab" aria-selected="true" data-tab="blocks">Latest blocks</button>
+      <button role="tab" aria-selected="false" data-tab="charts">Charts</button>
       <button role="tab" aria-selected="false" data-tab="peers">Peers</button>
       <button role="tab" aria-selected="false" data-tab="wallet">Wallet</button>
       <button role="tab" aria-selected="false" data-tab="connect">Connect</button>
+      <button role="tab" aria-selected="false" data-tab="settings">Settings</button>
     </nav>
 
     <section class="card panel" id="tab-blocks">
       <ol id="blocks" class="blocks"><li class="muted">Waiting for the node.</li></ol>
+    </section>
+
+    <section class="card panel charts" id="tab-charts" hidden>
+      <div class="chart-bar">
+        <div class="seg" role="group" aria-label="Time range">
+          <button data-range="24h">24 hours</button><button data-range="7d">7 days</button>
+        </div>
+        <p class="muted small" id="charts-status" aria-live="polite"></p>
+      </div>
+      <div id="charts-body" hidden>
+        <p class="small" id="charts-summary"></p>
+
+        <div class="multiples">
+          <figure><h2>Network hashrate <span class="muted small" id="latest-hash"></span></h2><div class="chart" id="chart-hash"></div></figure>
+          <figure><h2>Difficulty</h2><div class="chart" id="chart-diff"></div></figure>
+        </div>
+
+        <h2>Blocks found <span class="muted small" id="chart-period"></span></h2>
+        <div class="chart" id="chart-blocks"></div>
+
+        <p><button class="btn" id="charts-table-toggle">Show as table</button></p>
+        <div class="scroll" id="charts-table" hidden>
+          <table class="peers">
+            <thead><tr><th>Time</th><th class="num">Blocks</th><th class="num">Hashrate</th><th class="num">Difficulty</th></tr></thead>
+            <tbody id="chart-rows"></tbody>
+          </table>
+        </div>
+        <p class="muted small chart-foot">Hashrate is estimated from the difficulty of the blocks found. Times are your local time. There is no transaction chart: block headers on this version of Evrmore do not say how many transactions a block holds.</p>
+      </div>
     </section>
 
     <section class="card panel" id="tab-peers" hidden>
@@ -113,10 +145,59 @@
       </dl>
       <p class="muted small">This password lets anything that has it use the node's wallet. Keep <em>Require Umbrel login</em> switched on for this app, under App Settings: it is what stops a browser on your home network opening this page. Other apps installed on this Umbrel can read these credentials from here regardless.</p>
     </section>
+
+    <section class="card panel settings" id="tab-settings" hidden>
+      <p class="muted" id="settings-off" hidden>Settings can't be changed from this page in this setup. Put them in <code>user.conf</code> in the node's data directory.</p>
+      <form id="settings-form" hidden novalidate>
+        <h2>Peers</h2>
+        <div class="setting">
+          <label for="s-listen">Allow incoming connections</label>
+          <input type="checkbox" class="switch" id="s-listen" data-key="listen">
+          <p class="muted small">Other nodes can connect to yours. For nodes outside your home network, the P2P port must also be forwarded on your router.</p>
+        </div>
+        <div class="setting">
+          <label for="s-maxconnections">Maximum connections</label>
+          <input type="number" id="s-maxconnections" data-key="maxconnections" inputmode="numeric">
+          <p class="muted small">Peers in and out together. Fewer uses less bandwidth and memory.</p>
+        </div>
+        <div class="setting">
+          <label for="s-blocksonly">Blocks only</label>
+          <input type="checkbox" class="switch" id="s-blocksonly" data-key="blocksonly">
+          <p class="muted small">Download new blocks but not unconfirmed transactions. Uses much less bandwidth; the mempool stays empty. An EvrLight seller watching for payments needs the mempool, so leave this off for one.</p>
+        </div>
+        <div class="setting">
+          <label for="s-maxuploadtarget">Upload limit per day <span class="muted">MiB</span></label>
+          <input type="number" id="s-maxuploadtarget" data-key="maxuploadtarget" inputmode="numeric">
+          <p class="muted small">0 for no limit. Once it is reached, the node stops sending old blocks to peers that are syncing; new blocks are still passed on.</p>
+        </div>
+
+        <h2>Performance</h2>
+        <div class="setting">
+          <label for="s-dbcache">Database cache <span class="muted">MiB</span></label>
+          <input type="number" id="s-dbcache" data-key="dbcache" inputmode="numeric">
+          <p class="muted small" id="dbcache-note">More memory makes the first sync faster.</p>
+        </div>
+        <div class="setting">
+          <label for="s-maxmempool">Mempool size <span class="muted">MB</span></label>
+          <input type="number" id="s-maxmempool" data-key="maxmempool" inputmode="numeric">
+          <p class="muted small">Memory for unconfirmed transactions.</p>
+        </div>
+
+        <p class="muted small settings-ix">The four indexes EvrLight reads (<code>txindex</code>, <code>addressindex</code>, <code>spentindex</code>, <code>assetindex</code>) are always on and are not settings here.</p>
+
+        <div class="settings-actions">
+          <button type="submit" class="primary" id="settings-save">Save and restart node</button>
+          <button type="button" class="btn" id="settings-defaults">Defaults</button>
+          <p class="small" id="settings-msg" role="status"></p>
+        </div>
+        <p class="muted small">Saving restarts the node; it is back within a minute or two, and apps that use it reconnect by themselves. These settings take precedence over the same ones in <code>user.conf</code>.</p>
+      </form>
+    </section>
   </main>
 
   <footer class="muted small">
-    <span id="updated">Not updated yet</span> · <a href="https://evrmorecoin.org" target="_blank" rel="noopener noreferrer">evrmorecoin.org</a>
+    <span id="updated">Not updated yet</span> · <a href="https://evrmorecoin.org" target="_blank" rel="noopener noreferrer">evrmorecoin.org</a><br>
+    Peer locations are approximate, to the nearest city, looked up on this device. <a href="https://db-ip.com" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a>
   </footer>
 </body>
 </html>
