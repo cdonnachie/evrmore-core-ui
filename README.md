@@ -190,6 +190,21 @@ rest on the source rather than on having seen them. Nor has the mainnet probe
 address been put to a mainnet node yet, the wallet tab been seen with assets
 in it, the peer list with many peers, or the page at phone width.
 
+The globe, live updates, Charts and Settings were checked on regtest against Evrmore
+2.0.0test1: a block reached an open page as an event; a save restarted the node with the
+new values, including with incoming connections off (the node image leaves out `bind=` then,
+as the node refuses to start with both); and both tabs render. Not yet seen on a synced
+node with real peers.
+
+## Map data
+
+`geo/ip-place.bin.gz` and `public/globe-land.json` are built by `tools/build-geo.js` from
+[DB-IP IP to City Lite](https://db-ip.com/db/download/ip-to-city-lite) under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), credited on the page as the
+licence requires, and [Natural Earth](https://www.naturalearthdata.com) land, public domain.
+The current table is from December 2026; see the
+[Avian Core dashboard](https://github.com/AvianNetwork/avian-core-ui) for how to refresh it.
+
 ## The logomark
 
 `logomark.svg` is Evrmore's own, taken from the
