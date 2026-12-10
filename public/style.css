@@ -19,6 +19,8 @@
 }
 
 * { box-sizing: border-box; }
+/* Elements laid out with flex or grid still hide when told to */
+[hidden] { display: none !important; }
 html { -webkit-text-size-adjust: 100%; }
 body {
   margin: 0;
@@ -171,6 +173,29 @@ button.primary:disabled { background: var(--card-2); color: var(--muted); cursor
 .small.bad { color: var(--bad); }
 .small.ok { color: var(--spring); }
 
+/* Wallet tab */
+.wallet-nudge { margin: 12px 0 4px; display: grid; gap: 10px; }
+.wallet-nudge strong { color: var(--warn); }
+.receive { display: flex; align-items: flex-start; gap: 20px; flex-wrap: wrap; margin-top: 10px; }
+.receive-text { flex: 1 1 260px; min-width: 0; display: grid; gap: 8px; }
+.receive-addr { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.qr { flex: none; width: 168px; padding: 0; border-radius: 8px; overflow: hidden; background: #ffffff; }
+.qr svg { display: block; width: 100%; height: auto; }
+#tab-wallet h2 .state { margin-left: 8px; vertical-align: 2px; }
+#tab-wallet button:disabled { opacity: 0.5; cursor: default; }
+.wallet-form { display: flex; align-items: flex-end; gap: 10px 14px; flex-wrap: wrap; margin: 12px 0 4px; }
+.wallet-form label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+.wallet-form input, .wallet-form select { font: inherit; color: var(--ink); background: var(--night); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; min-width: 0; width: 220px; max-width: 100%; }
+.wallet-form input:focus-visible, .wallet-form select:focus-visible { outline: 2px solid var(--azure); outline-offset: 1px; }
+#tab-wallet details { margin-top: 12px; }
+#tab-wallet summary { cursor: pointer; color: var(--azure); }
+#enc-msg, #words-msg { margin-top: 8px; }
+#enc-none p, #enc-locked p, #enc-unlocked p { max-width: 680px; }
+#enc-unlocked p + p { margin-top: 10px; }
+.words { list-style: decimal inside; margin: 12px 0 8px; padding: 14px 16px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 18px; background: var(--card-2); border-radius: 8px; max-width: 560px; font-family: "Roboto Mono", ui-monospace, Menlo, Consolas, monospace; }
+.words li::marker { color: var(--muted); }
+.words-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+
 .scroll { overflow-x: auto; }
 table.peers { width: 100%; border-collapse: collapse; font-size: 14px; }
 .peers th { text-align: left; color: var(--muted); font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; padding: 12px 10px 8px 0; }
@@ -201,6 +226,9 @@ footer { padding-top: 22px; padding-bottom: 28px; text-align: center; }
   .blocks li { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "h when" "hash hash"; gap: 4px 12px; }
   .blocks .when { text-align: right; }
   .pill { font-size: 12px; padding: 5px 10px; }
+  .words { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .wallet-form input, .wallet-form select { width: 100%; }
+  .wallet-form label { flex: 1 1 100%; }
   .card { padding: 16px; }
   .card.hero { padding: 0; }
 }

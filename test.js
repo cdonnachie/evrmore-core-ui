@@ -12,7 +12,36 @@ const assert = require('node:assert');
 const {
   readTxIndex, readAddressIndex, readAssetIndex, readSpentIndex,
   throwIfWarmingUp, indexesTtl, cached, classifyFetchError, peerNetwork, splitUnits,
+  encryptionOf, addressList,
 } = require('./server.js');
+const { qrMatrix } = require('./public/qr.js');
+
+test('encryption state: never encrypted, locked, unlocked, and an unlock that ran out', () => {
+  assert.deepEqual(encryptionOf({ walletname: 'wallet.dat' }), { encryption: 'none', unlockedUntil: null });
+  assert.deepEqual(encryptionOf({ unlocked_until: 0 }), { encryption: 'locked', unlockedUntil: null });
+  const later = Math.floor(Date.now() / 1000) + 600;
+  assert.deepEqual(encryptionOf({ unlocked_until: later }), { encryption: 'unlocked', unlockedUntil: later });
+  // The node keeps the old time until its relock timer has run
+  assert.equal(encryptionOf({ unlocked_until: Math.floor(Date.now() / 1000) - 5 }).encryption, 'locked');
+});
+
+test('addresses: given out ones held or not, change only while it holds, most held first', () => {
+  const list = addressList(
+    [{ address: 'A', amount: 0 }, { address: 'B', amount: 5 }],
+    [{ address: 'B', amount: 2 }, { address: 'B', amount: 1.5 }, { address: 'C', amount: 10 }],
+  );
+  assert.deepEqual(list, [{ address: 'C', evr: 10 }, { address: 'B', evr: 3.5 }, { address: 'A', evr: 0 }]);
+});
+
+test('QR: an address fits version 3, and the function patterns are where they belong', () => {
+  const m = qrMatrix('EH9uVaqWRxHuzJbroqzX18yxmeW8XVJyV9');
+  assert.equal(m.length, 29);
+  // Finder corners dark, the ring inside them light, the dark module beside the lower finder
+  for (const [x, y] of [[0, 0], [28, 0], [0, 28]]) assert.equal(m[y][x], true);
+  assert.equal(m[1][1], false);
+  assert.equal(m[m.length - 8][8], true);
+  assert.throws(() => qrMatrix('w'.repeat(181)));
+});
 
 test('txindex is told apart by the message naming the switch', () => {
   // With the index on, the made-up transaction is simply not there.

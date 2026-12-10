@@ -130,17 +130,37 @@ function showError(message) {
 // A node that is busy verifying blocks stops answering for a while. It is neither starting nor
 // broken, and the figures already on the page are no longer current. Saying when they are from,
 // and dimming them, is the difference between a stale dashboard and a dishonest one.
-function showBusy(message) {
-  if (!lastUpdate) return showStarting(message);
+function showBusy(message, tip) {
+  if (!lastUpdate) return showStarting(tip ? `${message} It has reached block ${fmtInt(tip.height)}.` : message);
+  // A syncing node holds its main lock for long stretches; that is the sync, not a fault.
+  // The block watcher still knows the height, so the count keeps moving.
+  if (lastChain && !lastChain.synced) {
+    setPill('sync', 'Synchronising');
+    setState('sync', 'Verifying blocks');
+    showSyncHeight(tip ? tip.height : lastChain.blocks);
+    return;
+  }
   setPill('wait', 'Busy');
   setState('', 'Busy');
   $('sync-note').textContent = `${message} The figures below are from ${timeOf(lastUpdate)}.`;
 }
 
+// While syncing: the height from the latest block event or busy answer, against the headers
+// from the last full reading
+function showSyncHeight(height) {
+  if (!lastChain || height == null) return;
+  const headers = Math.max(lastChain.headers, height);
+  $('sync-note').textContent = document.body.classList.contains('stale')
+    ? `Block ${fmtInt(height)} of ${fmtInt(headers)} · the node is busy verifying blocks, so the other figures are from ${timeOf(lastUpdate)}.`
+    : `Block ${fmtInt(height)} of ${fmtInt(headers)}${lastChain.from ? ` · verifying blocks from ${lastChain.from}` : ''}`;
+}
+let lastChain = null;
+
 function renderStatus(s) {
   const { chain, node, mempool, mining } = s;
   // initialblockdownload is not reported by every release this old; fall back to the heights.
   const synced = chain.ibd === null ? chain.headers > 0 && chain.blocks >= chain.headers : !chain.ibd && chain.blocks >= chain.headers - 1;
+  lastChain = { synced, blocks: chain.blocks, headers: chain.headers, from: chain.tipTime ? new Date(chain.tipTime * 1000).toLocaleDateString() : null };
   const net = NETWORK_NAMES[chain.network] ?? chain.network;
 
   $('version').textContent = `${node.version.replace(/^\/|\/$/g, '').replace(':', ' ')}`;
@@ -269,12 +289,25 @@ function renderIndexes(data) {
 }
 
 function renderWallet(w) {
-  if (!w || w.state === 'starting' || w.state === 'error') return;
+  // A node starting, busy or failing says nothing about the wallet: keep what is shown
+  if (!w || w.state) return;
+  if (window.walletPanel) window.walletPanel.update(w);
   if (!w.enabled) {
     $('evr-balance').textContent = 'No wallet';
     placeholder($('asset-rows'), 2, 'This node runs without a wallet.');
+    placeholder($('address-rows'), 2, 'This node runs without a wallet.');
     return;
   }
+  const addresses = w.addresses || [];
+  if (addresses.length) {
+    $('address-rows').replaceChildren(...addresses.map((a) => row([[a.address, 'mono'], [fmtQuantity(a.evr), 'num mono']])));
+  } else {
+    placeholder($('address-rows'), 2, 'No address given out yet. New address makes one.');
+  }
+  $('address-count').textContent = addresses.length ? fmtInt(w.addressesTotal) : '';
+  const addrNote = $('address-note');
+  addrNote.hidden = w.addressesTotal <= addresses.length;
+  addrNote.textContent = addrNote.hidden ? '' : `Showing the ${addresses.length} that hold the most, of ${fmtInt(w.addressesTotal)}.`;
   $('evr-balance').textContent = w.evr == null ? (w.evrError || 'unreadable') : `${fmtQuantity(w.evr)} EVR`;
   if (w.assets.length) {
     $('asset-rows').replaceChildren(...w.assets.map((a) => row([[a.name, 'mono'], [fmtQuantity(a.quantity), 'num mono']])));
@@ -295,7 +328,11 @@ async function pollStatus() {
     const s = await getJson('api/status');
     current = s.state === 'running';
     if (current) { renderStatus(s); lastUpdate = Date.now(); }
-    else if (s.state === 'busy') showBusy(s.message);
+    else if (s.state === 'busy') {
+      // A page opened while the node is busy starts from the server's last reading
+      if (!lastUpdate && s.last) { renderStatus(s.last); lastUpdate = s.lastAt; }
+      showBusy(s.message, s.tip);
+    }
     else if (s.state === 'starting') showStarting(s.message);
     else showError(s.message);
   } catch {
@@ -325,7 +362,15 @@ function connectEvents() {
   es.onopen = () => { live = true; showUpdated(); };
   es.onerror = () => { live = false; showUpdated(); }; // EventSource reconnects by itself
   es.addEventListener('block', (e) => {
-    try { newHash = JSON.parse(e.data).hash; } catch { newHash = null; }
+    let data = null;
+    try { data = JSON.parse(e.data); } catch { /* an event without a body still means a block */ }
+    // Syncing, blocks arrive every second and each full reading competes with the sync for
+    // the node's main lock: move the count, and leave the rest to the regular poll
+    if (lastChain && !lastChain.synced) {
+      if (data) showSyncHeight(data.height);
+      return;
+    }
+    newHash = data ? data.hash : null;
     pollStatus();
     pollBlocks();
     if (window.nodeGlobe) window.nodeGlobe.block();
@@ -405,4 +450,6 @@ setInterval(pollStatus, STATUS_MS);
 setInterval(() => { if (!live) pollBlocks(); }, BLOCKS_MS);
 setInterval(() => { if (live) pollBlocks(); }, BLOCKS_MS * 8);
 setInterval(pollIndexes, INDEX_MS);
-setInterval(pollWallet, WALLET_MS);
+// The wallet's calls wait on the same lock a syncing node holds: read it only while it is shown
+setInterval(() => { if (!$('tab-wallet').hidden) pollWallet(); }, WALLET_MS);
+document.querySelector('.tabs [data-tab="wallet"]').addEventListener('click', pollWallet);

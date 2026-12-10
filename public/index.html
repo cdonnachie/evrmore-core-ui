@@ -10,6 +10,8 @@
   <script src="app.js" defer></script>
   <script src="charts.js" defer></script>
   <script src="settings.js" defer></script>
+  <script src="qr.js" defer></script>
+  <script src="wallet.js" defer></script>
 </head>
 <body>
   <header class="top">
@@ -115,10 +117,37 @@
 
     <section class="card panel" id="tab-wallet" hidden>
       <h2>This node's wallet</h2>
-      <p class="muted">What the node holds. This page only reads: it cannot send, sign or create an address, and it never sees a key or a seed.</p>
+      <p class="muted">What the node holds, and addresses to send to it. This page cannot send or sign anything.</p>
+
+      <div class="card warning small wallet-nudge" id="words-nudge" hidden>
+        <p><strong>Write down this wallet's 12 words.</strong> With them the wallet can be restored even if this device is lost. Anyone who has them can take what it holds, so keep them offline.</p>
+        <p><button class="btn" id="nudge-show">Show the words</button></p>
+      </div>
+
       <dl class="pairs wide">
         <dt>EVR balance</dt><dd class="mono" id="evr-balance">–</dd>
       </dl>
+
+      <h2>Receive</h2>
+      <p class="muted small">Send EVR or assets to an address of this wallet. Each new address is a fresh one; earlier ones keep working.</p>
+      <div class="receive">
+        <div class="receive-text">
+          <p><button class="btn" id="new-address">New address</button></p>
+          <p class="receive-addr" id="receive-addr-row" hidden><code id="receive-addr"></code> <button class="copy" data-copy="receive-addr">Copy</button></p>
+          <p class="small" id="receive-msg" role="status"></p>
+        </div>
+        <div class="qr" id="receive-qr" hidden></div>
+      </div>
+
+      <h2>Addresses <span class="muted small" id="address-count"></span></h2>
+      <div class="scroll">
+        <table class="peers">
+          <thead><tr><th>Address</th><th class="num">EVR held</th></tr></thead>
+          <tbody id="address-rows"><tr><td colspan="2" class="muted">Waiting for the node.</td></tr></tbody>
+        </table>
+      </div>
+      <p class="muted small" id="address-note" hidden></p>
+
       <h2>Assets</h2>
       <div class="scroll">
         <table class="peers">
@@ -127,6 +156,56 @@
         </table>
       </div>
       <p class="muted small" id="asset-note" hidden></p>
+
+      <h2>Encryption <span class="state" id="enc-state"></span></h2>
+      <div id="enc-none" hidden>
+        <p class="muted small">Without encryption, the wallet's keys sit on disk as they are, and so in any copy or backup of it. A passphrase protects them. The node restarts to do it, and from then on starts locked: an EvrLight seller cannot sign a sale until you unlock the wallet here. Encryption cannot be taken off again; the passphrase can be changed. If you forget it, only the 12 words get the wallet back.</p>
+        <form class="wallet-form" id="encrypt-form" novalidate>
+          <label>New passphrase <input type="password" id="enc-pass" autocomplete="new-password" minlength="8"></label>
+          <label>Repeat it <input type="password" id="enc-pass2" autocomplete="new-password"></label>
+          <button type="submit" class="primary">Encrypt and restart node</button>
+        </form>
+      </div>
+      <div id="enc-locked" hidden>
+        <p class="muted small">Locked: the wallet can receive, but nothing can sign with it. An EvrLight seller needs it unlocked. While it is unlocked, anything with the RPC password can spend from it.</p>
+        <form class="wallet-form" id="unlock-form" novalidate>
+          <label>Passphrase <input type="password" id="unlock-pass" autocomplete="current-password"></label>
+          <label>For <select id="unlock-for">
+            <option value="600">10 minutes</option>
+            <option value="3600">1 hour</option>
+            <option value="86400">1 day</option>
+            <option value="100000000" selected>Until the node restarts</option>
+          </select></label>
+          <button type="submit" class="primary">Unlock</button>
+        </form>
+      </div>
+      <div id="enc-unlocked" hidden>
+        <p class="muted small" id="unlocked-note"></p>
+        <p><button class="btn" id="lock-now">Lock now</button></p>
+      </div>
+      <details id="change-pass" hidden>
+        <summary class="small">Change the passphrase</summary>
+        <form class="wallet-form" id="change-form" novalidate>
+          <label>Current passphrase <input type="password" id="change-old" autocomplete="current-password"></label>
+          <label>New passphrase <input type="password" id="change-new" autocomplete="new-password" minlength="8"></label>
+          <label>Repeat it <input type="password" id="change-new2" autocomplete="new-password"></label>
+          <button type="submit" class="primary">Change passphrase</button>
+        </form>
+      </details>
+      <p class="small" id="enc-msg" role="status"></p>
+
+      <h2>Recovery words</h2>
+      <p class="muted small">The 12 words this wallet was made from. They bring back every address it has given out or ever will. Show them only where nobody can see your screen.</p>
+      <form class="wallet-form" id="words-form" novalidate>
+        <label id="words-pass-label" hidden>Passphrase <input type="password" id="words-pass" autocomplete="current-password"></label>
+        <button type="submit" class="btn" id="words-show">Show the words</button>
+      </form>
+      <div id="words-box" hidden>
+        <ol class="words" id="words-list"></ol>
+        <p class="small" id="words-extra" hidden></p>
+        <p class="words-actions"><button class="primary" id="words-noted">I have written them down</button> <button class="btn" id="words-hide">Hide</button></p>
+      </div>
+      <p class="small" id="words-msg" role="status"></p>
     </section>
 
     <section class="card panel" id="tab-connect" hidden>

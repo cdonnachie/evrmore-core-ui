@@ -1,7 +1,8 @@
 'use strict';
-// Dashboard for an Evrmore Core node. Serves the page in public/ and a small JSON API built
-// from read-only RPC calls. The browser never talks to the node: only the calls below are made,
-// none of which can spend, sign or move anything.
+// Dashboard for an Evrmore Core node. Serves the page in public/ and a small JSON API. The
+// browser never talks to the node: only the calls below are made, none of which can spend,
+// sign or move anything. The few that change something (settings, and the wallet's new
+// address, encryption, unlock and words) take requests from the app's own page alone.
 //
 // Evrmore Core descends from a Bitcoin Core around 0.16, so several fields a modern node
 // reports are missing here: connections_in/out, peer connection_type and peer network all
@@ -348,15 +349,44 @@ async function indexes() {
   };
 }
 
-// The node's own wallet: what it holds, never how to spend it. No key, seed, private key or
-// address-with-balance listing is read, and nothing here can move funds.
+// The node's own wallet: what it holds, its addresses, and whether it is encrypted. Nothing
+// here can send or sign. The few changes the page can make are in walletPost.
+const ADDRESSES_SHOWN = 100;
+
+// "none" for a wallet that was never encrypted; unlocked_until is only reported for one that was
+function encryptionOf(info) {
+  if (!info || !('unlocked_until' in info)) return { encryption: 'none', unlockedUntil: null };
+  const until = Number(info.unlocked_until) || 0;
+  return until > Date.now() / 1000
+    ? { encryption: 'unlocked', unlockedUntil: until }
+    : { encryption: 'locked', unlockedUntil: null };
+}
+
+// Addresses handed out by getnewaddress are in the address book, held or not; change addresses
+// show up only while they hold something. EVR held now, from the unspent outputs. What an
+// address has received is not shown: listreceivedbyaddress leaves out mined coins.
+function addressList(received, unspent) {
+  const byAddress = new Map();
+  for (const r of received) byAddress.set(r.address, { address: r.address, evr: 0 });
+  for (const u of unspent) {
+    const a = byAddress.get(u.address) || { address: u.address, evr: 0 };
+    a.evr += u.amount || 0;
+    byAddress.set(u.address, a);
+  }
+  return [...byAddress.values()].sort((a, b) => b.evr - a.evr || a.address.localeCompare(b.address));
+}
+
 async function wallet() {
-  const [balance, assets] = await rpcSettled([['getbalance'], ['listmyassets']]);
+  const [balance, assets, info, unspent, received] = await rpcSettled([
+    ['getbalance'], ['listmyassets'], ['getwalletinfo'], ['listunspent', [0]], ['listreceivedbyaddress', [0, true]],
+  ]);
+  throwIfWarmingUp([balance, info]);
   if (!balance.ok && /method not found|disabled/i.test(balance.message)) {
     return { enabled: false, evr: null, assets: [], truncated: false };
   }
   const held = assets.ok && assets.value && typeof assets.value === 'object' ? assets.value : {};
   const names = Object.keys(held).sort();
+  const addresses = addressList(received.ok ? received.value : [], unspent.ok ? unspent.value : []);
   return {
     enabled: true,
     evr: balance.ok ? balance.value : null,
@@ -364,7 +394,119 @@ async function wallet() {
     assets: names.slice(0, ASSETS_SHOWN).map((name) => ({ name, quantity: held[name] })),
     truncated: names.length > ASSETS_SHOWN,
     total: names.length,
+    addresses: addresses.slice(0, ADDRESSES_SHOWN),
+    addressesTotal: addresses.length,
+    ...encryptionOf(info.ok ? info.value : null),
+    hasWords: info.ok ? (hasWords.get(info.value.hdseedid) ?? null) : null,
+    wordsNoted: wordsNoted(),
   };
+}
+
+// Whether a wallet has 12 words, by its seed id. Nothing reports it; getmywords answers or
+// refuses, so it is learned the first time the words are asked for. Older wallets have none,
+// and an older wallet gets a new seed when it is encrypted, hence the seed id.
+const hasWords = new Map();
+
+// Whether the user has said the wallet's words are written down. Kept beside the settings, so
+// it survives a restart (NOTED_FILE, below); without a settings folder the page keeps asking.
+function wordsNoted() {
+  if (!NOTED_FILE) return null;
+  try { fs.accessSync(NOTED_FILE); return true; } catch { return false; }
+}
+function setWordsNoted() {
+  if (NOTED_FILE) fs.writeFileSync(NOTED_FILE, `${new Date().toISOString()}\n`, { mode: 0o644 });
+}
+
+// How long an unlock lasts. The last one is "until the node restarts", which an EvrLight seller
+// left running needs: the node forgets the unlock at every start in any case.
+const UNLOCK_SECONDS = [600, 3600, 86400, 100_000_000];
+const MIN_PASSPHRASE = 8;
+const NO_WORDS = /doesn't have 12 words/;
+const RPC_PASSPHRASE_INCORRECT = -14;
+
+const isText = (v, max = 1024) => typeof v === 'string' && v.length > 0 && v.length <= max;
+
+// Each returns [status, body]. A passphrase is passed to the node and dropped: never logged,
+// stored or sent back.
+const WALLET_ACTIONS = {
+  async address() {
+    const [address] = await rpcBatch([['getnewaddress']]);
+    return [200, { address }];
+  },
+
+  async unlock({ passphrase, seconds }) {
+    if (!isText(passphrase)) return [400, { error: 'Enter the wallet passphrase.' }];
+    if (!UNLOCK_SECONDS.includes(seconds)) return [400, { error: 'Choose how long to keep it unlocked.' }];
+    await rpcBatch([['walletpassphrase', [passphrase, seconds]]]);
+    return [200, { ok: true }];
+  },
+
+  async lock() {
+    await rpcBatch([['walletlock']]);
+    return [200, { ok: true }];
+  },
+
+  // The node stops once the wallet is encrypted; its entrypoint starts it again. A 12-word
+  // wallet keeps its words. An older one gets a new seed, which only the wallet file holds.
+  async encrypt({ passphrase }) {
+    if (!isText(passphrase) || passphrase.length < MIN_PASSPHRASE) {
+      return [400, { error: `The passphrase needs at least ${MIN_PASSPHRASE} characters.` }];
+    }
+    const [info] = await rpcBatch([['getwalletinfo']]);
+    const words = hasWords.get(info.hdseedid);
+    await rpcBatch([['encryptwallet', [passphrase]]]);
+    return [200, { ok: true, newSeed: words === false }];
+  },
+
+  async passphrase({ old, passphrase }) {
+    if (!isText(old)) return [400, { error: 'Enter the current passphrase.' }];
+    if (!isText(passphrase) || passphrase.length < MIN_PASSPHRASE) {
+      return [400, { error: `The new passphrase needs at least ${MIN_PASSPHRASE} characters.` }];
+    }
+    await rpcBatch([['walletpassphrasechange', [old, passphrase]]]);
+    return [200, { ok: true }];
+  },
+
+  // An encrypted wallet shows its words only for its passphrase. Checking it means unlocking:
+  // an unlocked wallet keeps the time it had left, and a locked one is locked again at once.
+  async words({ passphrase }) {
+    const [info] = await rpcBatch([['getwalletinfo']]);
+    const { encryption, unlockedUntil } = encryptionOf(info);
+    let relock = false;
+    if (encryption !== 'none') {
+      if (!isText(passphrase)) return [400, { error: 'Enter the wallet passphrase.' }];
+      const left = unlockedUntil ? Math.max(1, Math.ceil(unlockedUntil - Date.now() / 1000)) : 60;
+      await rpcBatch([['walletpassphrase', [passphrase, left]]]);
+      relock = encryption === 'locked';
+    }
+    try {
+      const [reply] = await rpcSettled([['getmywords']]);
+      if (!reply.ok) {
+        if (NO_WORDS.test(reply.message)) hasWords.set(info.hdseedid, false);
+        throw new RpcError(reply.code, reply.message);
+      }
+      hasWords.set(info.hdseedid, true);
+      const words = reply.value;
+      return [200, { words: String(words.word_list || '').trim().split(/\s+/), passphrase: words.passphrase || null }];
+    } finally {
+      if (relock) await rpcSettled([['walletlock']]);
+    }
+  },
+
+  async noted() {
+    setWordsNoted();
+    return [200, { ok: true }];
+  },
+};
+
+// What the node says, in the page's words where they help
+function walletError(e) {
+  if (e.code === RPC_PASSPHRASE_INCORRECT) return 'That is not the wallet\'s passphrase.';
+  if (e.code === -12) return 'The wallet has run out of new addresses while locked. Unlock it, and it makes more.';
+  if (NO_WORDS.test(e.message)) {
+    return 'This wallet was not made from 12 words, so there are none to show. Its backup is the wallet file itself.';
+  }
+  return e.message;
 }
 
 // Charts: the headers of the last 7 days, read once and then extended as blocks arrive
@@ -456,6 +598,7 @@ async function charts(rangeName) {
 // indexes are not here: EvrLight needs all four, so the node image keeps them on.
 const SETTINGS_DIR = process.env.SETTINGS_DIR || '';
 const SETTINGS_FILE = SETTINGS_DIR && path.join(SETTINGS_DIR, 'settings.conf');
+const NOTED_FILE = SETTINGS_DIR && path.join(SETTINGS_DIR, 'wallet-words-noted');
 // Only requests from these may change settings: comma-separated host names, or `gateway` for the
 // container's default gateway. On umbrelOS the proxy with the login runs on the host, so its
 // requests arrive from the gateway; other containers on the shared network connect from their
@@ -550,28 +693,70 @@ async function trustedClient(req) {
   return false;
 }
 
-async function settingsPost(req, res) {
-  if (!SETTINGS_FILE) return sendJson(res, 404, { error: 'Settings are not enabled.' });
-  // A form on another site cannot send JSON, and a script there is stopped by the Origin check
+// The body of a POST that changes something, or undefined once a refusal has been sent. A form
+// on another site cannot send JSON, and a script there is stopped by the Origin check; other
+// containers on the Umbrel's network are stopped by the trusted-proxy check.
+async function trustedJson(req, res, what) {
   const origin = req.headers.origin;
   if (!/^application\/json\b/.test(req.headers['content-type'] || '')
       || (origin && (() => { try { return new URL(origin).host !== req.headers.host; } catch { return true; } })())) {
-    return sendJson(res, 403, { error: 'Refused.' });
+    sendJson(res, 403, { error: 'Refused.' });
+    return undefined;
   }
-  if (!await trustedClient(req)) return sendJson(res, 403, { error: 'Settings can only be changed through the app\'s own page.' });
+  if (!await trustedClient(req)) {
+    sendJson(res, 403, { error: `${what} only through the app's own page.` });
+    return undefined;
+  }
   let body = '';
   for await (const chunk of req) {
     body += chunk;
-    if (body.length > 4096) return sendJson(res, 413, { error: 'Too large.' });
+    if (body.length > 4096) {
+      sendJson(res, 413, { error: 'Too large.' });
+      return undefined;
+    }
   }
-  let input;
-  try { input = JSON.parse(body); } catch { input = null; }
+  try { return JSON.parse(body); } catch { return null; }
+}
+
+async function settingsPost(req, res) {
+  if (!SETTINGS_FILE) return sendJson(res, 404, { error: 'Settings are not enabled.' });
+  const input = await trustedJson(req, res, 'Settings can be changed');
+  if (input === undefined) return;
   try {
     const error = await saveSettings(input);
     sendJson(res, error ? 400 : 200, error ? { error } : { ok: true });
   } catch (e) {
     console.error(e);
     sendJson(res, 500, { error: e instanceof RpcError ? `Saved, but the node could not be restarted: ${e.message}` : 'The settings could not be saved.' });
+  }
+}
+
+// One wallet change at a time: two at once (an unlock while the words are read, say) could
+// leave the wallet locked or unlocked other than as asked.
+let walletBusy = false;
+
+async function walletPost(req, res, name) {
+  const action = Object.hasOwn(WALLET_ACTIONS, name) ? WALLET_ACTIONS[name] : null;
+  if (!action) return sendJson(res, 404, { error: 'Not found.' });
+  const input = await trustedJson(req, res, 'The wallet can be changed');
+  if (input === undefined) return;
+  if (walletBusy) return sendJson(res, 409, { error: 'Another wallet change is still running. Try again in a moment.' });
+  walletBusy = true;
+  try {
+    const [code, body] = await action(input && typeof input === 'object' ? input : {});
+    sendJson(res, code, body);
+  } catch (e) {
+    if (e instanceof RpcError) {
+      // Each wrong guess costs a second, on top of the node's own key stretching
+      if (e.code === RPC_PASSPHRASE_INCORRECT) await sleep(1000);
+      sendJson(res, 400, { error: walletError(e) });
+    } else {
+      console.error(`wallet ${name}: ${e && e.name}`);
+      sendJson(res, 500, { error: 'Internal error.' });
+    }
+  } finally {
+    walletBusy = false;
+    cachedWallet.invalidate();
   }
 }
 
@@ -584,14 +769,21 @@ function broadcast(event, data) {
   for (const res of clients) res.write(msg);
 }
 
+// The tip as waitfornewblock last gave it. That call reads its own lock, not cs_main, so it
+// answers while a syncing node holds cs_main for tens of seconds and every other call waits.
+let liveTip = null;
+
 async function watchBlocks() {
   let tip = null;
   for (;;) {
     try {
-      if (!tip) [tip] = await rpcBatch([['getbestblockhash']]);
       // Returns when the tip changes, or with the current tip after 30 s. Evrmore's version takes
-      // no block hash, so a block found between two calls is noticed at the next return.
-      const [block] = await rpcBatch([['waitfornewblock', [30000]]], 45000);
+      // no block hash, so a block found between two calls is noticed at the next return. The
+      // first call returns at once, without cs_main, which getbestblockhash would need.
+      const [block] = await rpcBatch([['waitfornewblock', [tip ? 30000 : 1]]], 45000);
+      // A node that has not yet announced a tip reports a hash of zeros
+      if (block && block.hash && /[1-9a-f]/.test(block.hash)) liveTip = { height: block.height, hash: block.hash, at: Date.now() };
+      if (!tip && block) { tip = block.hash; continue; }
       if (block && block.hash && block.hash !== tip) {
         tip = block.hash;
         cachedStatus.invalidate();
@@ -648,6 +840,23 @@ function cached(fn, ms) {
   return get;
 }
 const cachedStatus = cached(status, 2000);
+
+// The last full reading, for a page that opens while the node is too busy to give one
+let lastStatus = null;
+const STATUS_PATIENCE = 3000;
+
+// /api/status. A node verifying blocks can take tens of seconds to answer. Once a reading is
+// in hand, the page gets that one (marked busy, with the live height) after a few seconds
+// instead of a blank page; the slow round carries on and replaces it when it lands.
+async function statusApi() {
+  const round = cachedStatus().then((s) => { lastStatus = { status: s, at: Date.now() }; return s; });
+  if (!lastStatus) return round;
+  const timer = sleep(STATUS_PATIENCE).then(() => null);
+  const s = await Promise.race([round, timer]);
+  round.catch(() => {}); // still running; its failure is reported by the next request
+  if (s) return s;
+  throw new RpcError('busy', 'The node is busy verifying blocks and has not answered yet.');
+}
 const cachedBlocks = cached(latestBlocks, 5000);
 const cachedIndexes = cached(indexes, indexesTtl);
 const cachedWallet = cached(wallet, 5000);
@@ -739,10 +948,14 @@ async function api(res, fn) {
     if (e instanceof RpcError) {
       // Three different things, and the page shows each of them differently: a node that has
       // not finished starting, one that is alive but too busy to answer, and a real failure.
+      // A busy node still says how far it has got, through the block watcher.
       const state = e.code === RPC_IN_WARMUP || e.code === 'unreachable' ? 'starting'
         : e.code === 'busy' ? 'busy'
           : 'error';
-      sendJson(res, 200, { state, message: e.message });
+      const busy = state === 'busy';
+      const tip = busy && liveTip ? { height: liveTip.height, at: liveTip.at } : undefined;
+      const last = busy && fn === statusApi && lastStatus ? lastStatus : undefined;
+      sendJson(res, 200, { state, message: e.message, tip, last: last && last.status, lastAt: last && last.at });
     } else {
       console.error(e);
       sendJson(res, 500, { state: 'error', message: 'Internal error.' });
@@ -753,11 +966,12 @@ async function api(res, fn) {
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
   if (req.method === 'POST' && url.pathname === '/api/settings') return settingsPost(req, res);
+  if (req.method === 'POST' && url.pathname.startsWith('/api/wallet/')) return walletPost(req, res, url.pathname.slice(12));
   if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'text/plain', 'Method not allowed');
   if (url.pathname === '/api/settings') return sendJson(res, 200, settingsInfo());
   if (url.pathname === '/api/events') return events(req, res);
   if (url.pathname === '/api/charts') return api(res, cachedCharts[url.searchParams.get('range')] || cachedCharts['24h']);
-  if (url.pathname === '/api/status') return api(res, cachedStatus);
+  if (url.pathname === '/api/status') return api(res, statusApi);
   if (url.pathname === '/api/blocks') return api(res, cachedBlocks);
   if (url.pathname === '/api/indexes') return api(res, cachedIndexes);
   if (url.pathname === '/api/wallet') return api(res, cachedWallet);
@@ -796,4 +1010,5 @@ if (require.main === module) {
 module.exports = {
   readTxIndex, readAddressIndex, readAssetIndex, readSpentIndex,
   throwIfWarmingUp, indexesTtl, cached, classifyFetchError, peerNetwork, splitUnits, server,
+  encryptionOf, addressList,
 };
