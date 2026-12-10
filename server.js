@@ -857,6 +857,18 @@ async function statusApi() {
   if (s) return s;
   throw new RpcError('busy', 'The node is busy verifying blocks and has not answered yet.');
 }
+
+// For the home-screen widgets: a fresh reading, or while the node is busy the last one with the
+// live height
+async function widgetStatus() {
+  try {
+    return await statusApi();
+  } catch (e) {
+    if (!(e instanceof RpcError && e.code === 'busy' && lastStatus)) throw e;
+    const s = lastStatus.status;
+    return liveTip ? { ...s, chain: { ...s.chain, blocks: Math.max(s.chain.blocks, liveTip.height) } } : s;
+  }
+}
 const cachedBlocks = cached(latestBlocks, 5000);
 const cachedIndexes = cached(indexes, indexesTtl);
 const cachedWallet = cached(wallet, 5000);
@@ -875,7 +887,7 @@ const hashItem = (n) => splitUnits(n || 0, ['H/s', 'kH/s', 'MH/s', 'GH/s', 'TH/s
 
 async function widgetStats() {
   let s;
-  try { s = await cachedStatus(); } catch { s = null; }
+  try { s = await widgetStatus(); } catch { s = null; }
   const ok = s && s.state === 'running';
   const dash = { text: '–', subtext: '' };
   return {
@@ -895,9 +907,11 @@ async function widgetSync() {
   const widget = (text, progress, progressLabel) =>
     ({ type: 'text-with-progress', refresh: '2s', link: '', title: 'Blockchain sync', text, progress, progressLabel });
   let s;
-  try { s = await cachedStatus(); } catch (e) {
-    s = e instanceof RpcError ? { state: e.code === -28 || e.code === 'unreachable' ? 'starting' : 'error', message: e.message } : null;
+  try { s = await widgetStatus(); } catch (e) {
+    s = e instanceof RpcError ? { state: e.code === -28 || e.code === 'unreachable' ? 'starting' : e.code === 'busy' ? 'busy' : 'error', message: e.message } : null;
   }
+  // Busy with no reading yet: a node that started mid-sync
+  if (s && s.state === 'busy') return widget('Syncing', 0, liveTip ? `Block ${liveTip.height.toLocaleString('en-US')}` : 'Busy verifying blocks');
   if (!s || s.state === 'error') return widget('Error', 0, s ? s.message : 'Internal error.');
   if (s.state === 'starting') {
     const m = /(\d+)%\s*$/.exec(s.message || '');

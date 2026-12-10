@@ -132,6 +132,7 @@ function showError(message) {
 // and dimming them, is the difference between a stale dashboard and a dishonest one.
 function showBusy(message, tip) {
   if (!lastUpdate) return showStarting(tip ? `${message} It has reached block ${fmtInt(tip.height)}.` : message);
+  document.body.classList.add('stale');
   // A syncing node holds its main lock for long stretches; that is the sync, not a fault.
   // The block watcher still knows the height, so the count keeps moving.
   if (lastChain && !lastChain.synced) {

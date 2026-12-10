@@ -134,7 +134,8 @@ The server also keeps its last full reading. Once it has one, `/api/status`
 waits three seconds for a new one and then answers busy with the old one, so a
 page opened during a sync draws the last figures, dimmed, instead of showing
 "Connecting" for fifteen seconds and then "Starting". The slow round carries on
-and replaces it when it lands.
+and replaces it when it lands. The home-screen widgets use the same reading, with
+the live height, rather than showing "Error" while the node is busy.
 
 The node image runs 16 RPC threads instead of 4, so the dashboard, EvrLight
 and `evrmore-cli` do not also queue behind each other's waiting calls.
