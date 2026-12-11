@@ -29,8 +29,26 @@ test('addresses: given out ones held or not, change only while it holds, most he
   const list = addressList(
     [{ address: 'A', amount: 0 }, { address: 'B', amount: 5 }],
     [{ address: 'B', amount: 2 }, { address: 'B', amount: 1.5 }, { address: 'C', amount: 10 }],
+    [],
   );
-  assert.deepEqual(list, [{ address: 'C', evr: 10 }, { address: 'B', evr: 3.5 }, { address: 'A', evr: 0 }]);
+  assert.deepEqual(list, [
+    { address: 'C', evr: 10, maturing: 0 }, { address: 'B', evr: 3.5, maturing: 0 }, { address: 'A', evr: 0, maturing: 0 },
+  ]);
+});
+
+test('addresses: mined coins still maturing count by address, other categories do not', () => {
+  const list = addressList(
+    [{ address: 'A', amount: 0 }],
+    [],
+    [
+      { category: 'immature', address: 'M', amount: 1250.1 },
+      { category: 'immature', address: 'M', amount: 1250.1 },
+      { category: 'generate', address: 'M', amount: 1250.1 },  // mature: in listunspent instead
+      { category: 'orphan', address: 'O', amount: 1250.1 },
+      { category: 'receive', address: 'A', amount: 3 },
+    ],
+  );
+  assert.deepEqual(list, [{ address: 'M', evr: 0, maturing: 2500.2 }, { address: 'A', evr: 0, maturing: 0 }]);
 });
 
 test('QR: an address fits version 3, and the function patterns are where they belong', () => {

@@ -126,7 +126,10 @@
 
       <dl class="pairs wide">
         <dt>EVR balance</dt><dd class="mono" id="evr-balance">–</dd>
+        <dt id="evr-maturing-label" hidden>Mined, maturing</dt><dd class="mono" id="evr-maturing" hidden>–</dd>
+        <dt id="evr-unconfirmed-label" hidden>Unconfirmed</dt><dd class="mono" id="evr-unconfirmed" hidden>–</dd>
       </dl>
+      <p class="muted small" id="maturing-note" hidden>Coins this node mined can be spent once their block has 100 confirmations, about 100 minutes.</p>
 
       <h2>Receive</h2>
       <p class="muted small">Send EVR or assets to an address of this wallet. Each new address is a fresh one; earlier ones keep working.</p>
@@ -142,8 +145,8 @@
       <h2>Addresses <span class="muted small" id="address-count"></span></h2>
       <div class="scroll">
         <table class="peers">
-          <thead><tr><th>Address</th><th class="num">EVR held</th></tr></thead>
-          <tbody id="address-rows"><tr><td colspan="2" class="muted">Waiting for the node.</td></tr></tbody>
+          <thead><tr><th>Address</th><th class="num">EVR held</th><th class="num">Maturing</th><th></th></tr></thead>
+          <tbody id="address-rows"><tr><td colspan="4" class="muted">Waiting for the node.</td></tr></tbody>
         </table>
       </div>
       <p class="muted small" id="address-note" hidden></p>

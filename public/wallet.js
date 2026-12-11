@@ -57,7 +57,17 @@
     $('words-pass-label').hidden = !enc || enc === 'none';
   }
 
-  // Receive
+  // Receive: a new address, or one from the list, with its QR code
+  function showAddress(address) {
+    $('receive-addr').textContent = address;
+    $('receive-addr-row').hidden = false;
+    const qr = $('receive-qr');
+    qr.replaceChildren(window.qrSvg(address));
+    qr.firstChild.setAttribute('role', 'img');
+    qr.firstChild.setAttribute('aria-label', `QR code of ${address}`);
+    qr.hidden = false;
+  }
+
   $('new-address').addEventListener('click', async () => {
     const btn = $('new-address');
     btn.disabled = true;
@@ -66,13 +76,7 @@
     btn.disabled = false;
     if (r.error) { say($('receive-msg'), r.error, 'bad'); return; }
     say($('receive-msg'), '');
-    $('receive-addr').textContent = r.address;
-    $('receive-addr-row').hidden = false;
-    const qr = $('receive-qr');
-    qr.replaceChildren(window.qrSvg(r.address));
-    qr.firstChild.setAttribute('role', 'img');
-    qr.firstChild.setAttribute('aria-label', `QR code of ${r.address}`);
-    qr.hidden = false;
+    showAddress(r.address);
     pollWallet();
   });
 
@@ -184,5 +188,11 @@
   }));
   document.addEventListener('visibilitychange', () => { if (document.hidden) hideWords(); });
 
-  window.walletPanel = { update };
+  window.walletPanel = {
+    update,
+    showAddress(address) {
+      showAddress(address);
+      $('receive-addr-row').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    },
+  };
 })();

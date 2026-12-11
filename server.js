@@ -364,21 +364,32 @@ function encryptionOf(info) {
 
 // Addresses handed out by getnewaddress are in the address book, held or not; change addresses
 // show up only while they hold something. EVR held now, from the unspent outputs. What an
-// address has received is not shown: listreceivedbyaddress leaves out mined coins.
-function addressList(received, unspent) {
+// address has received is not shown: listreceivedbyaddress leaves out mined coins. Mined coins
+// short of 100 confirmations are in no unspent list either; listtransactions has them, as
+// "immature", by address.
+function addressList(received, unspent, transactions) {
   const byAddress = new Map();
-  for (const r of received) byAddress.set(r.address, { address: r.address, evr: 0 });
-  for (const u of unspent) {
-    const a = byAddress.get(u.address) || { address: u.address, evr: 0 };
-    a.evr += u.amount || 0;
-    byAddress.set(u.address, a);
+  const entry = (address) => {
+    if (!byAddress.has(address)) byAddress.set(address, { address, evr: 0, maturing: 0 });
+    return byAddress.get(address);
+  };
+  for (const r of received) entry(r.address);
+  for (const u of unspent) entry(u.address).evr += u.amount || 0;
+  for (const t of transactions) {
+    if (t.category === 'immature' && t.address) entry(t.address).maturing += t.amount || 0;
   }
-  return [...byAddress.values()].sort((a, b) => b.evr - a.evr || a.address.localeCompare(b.address));
+  const total = (a) => a.evr + a.maturing;
+  return [...byAddress.values()].sort((a, b) => total(b) - total(a) || a.address.localeCompare(b.address));
 }
 
+// Mined coins mature in 100 blocks, so the last 1,000 wallet transactions hold every maturing one
+// unless the wallet also took in hundreds of others in that time
+const TRANSACTIONS_READ = 1000;
+
 async function wallet() {
-  const [balance, assets, info, unspent, received] = await rpcSettled([
+  const [balance, assets, info, unspent, received, transactions] = await rpcSettled([
     ['getbalance'], ['listmyassets'], ['getwalletinfo'], ['listunspent', [0]], ['listreceivedbyaddress', [0, true]],
+    ['listtransactions', ['*', TRANSACTIONS_READ, 0, true]],
   ]);
   throwIfWarmingUp([balance, info]);
   if (!balance.ok && /method not found|disabled/i.test(balance.message)) {
@@ -386,11 +397,14 @@ async function wallet() {
   }
   const held = assets.ok && assets.value && typeof assets.value === 'object' ? assets.value : {};
   const names = Object.keys(held).sort();
-  const addresses = addressList(received.ok ? received.value : [], unspent.ok ? unspent.value : []);
+  const addresses = addressList(received.ok ? received.value : [], unspent.ok ? unspent.value : [],
+    transactions.ok && Array.isArray(transactions.value) ? transactions.value : []);
   return {
     enabled: true,
     evr: balance.ok ? balance.value : null,
     evrError: balance.ok ? null : balance.message,
+    maturing: info.ok ? info.value.immature_balance ?? null : null,
+    unconfirmed: info.ok ? info.value.unconfirmed_balance ?? null : null,
     assets: names.slice(0, ASSETS_SHOWN).map((name) => ({ name, quantity: held[name] })),
     truncated: names.length > ASSETS_SHOWN,
     total: names.length,

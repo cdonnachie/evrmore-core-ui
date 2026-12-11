@@ -296,15 +296,36 @@ function renderWallet(w) {
   if (!w.enabled) {
     $('evr-balance').textContent = 'No wallet';
     placeholder($('asset-rows'), 2, 'This node runs without a wallet.');
-    placeholder($('address-rows'), 2, 'This node runs without a wallet.');
+    placeholder($('address-rows'), 4, 'This node runs without a wallet.');
     return;
   }
   const addresses = w.addresses || [];
   if (addresses.length) {
-    $('address-rows').replaceChildren(...addresses.map((a) => row([[a.address, 'mono'], [fmtQuantity(a.evr), 'num mono']])));
+    $('address-rows').replaceChildren(...addresses.map((a) => {
+      const tr = row([[a.address, 'mono'], [fmtQuantity(a.evr), 'num mono'], [a.maturing ? fmtQuantity(a.maturing) : '', 'num mono']]);
+      const td = document.createElement('td');
+      td.className = 'num';
+      const btn = document.createElement('button');
+      btn.className = 'copy';
+      btn.textContent = 'QR';
+      btn.setAttribute('aria-label', `Show the QR code of ${a.address}`);
+      btn.addEventListener('click', () => window.walletPanel && window.walletPanel.showAddress(a.address));
+      td.append(btn);
+      tr.append(td);
+      return tr;
+    }));
   } else {
-    placeholder($('address-rows'), 2, 'No address given out yet. New address makes one.');
+    placeholder($('address-rows'), 4, 'No address given out yet. New address makes one.');
   }
+  const showAmount = (id, value) => {
+    const on = value != null && value > 0;
+    $(id).hidden = !on;
+    $(`${id}-label`).hidden = !on;
+    $(id).textContent = on ? `${fmtQuantity(value)} EVR` : '';
+    return on;
+  };
+  $('maturing-note').hidden = !showAmount('evr-maturing', w.maturing);
+  showAmount('evr-unconfirmed', w.unconfirmed);
   $('address-count').textContent = addresses.length ? fmtInt(w.addressesTotal) : '';
   const addrNote = $('address-note');
   addrNote.hidden = w.addressesTotal <= addresses.length;
